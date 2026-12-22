@@ -249,28 +249,27 @@ struct HTTPResponse: Sendable {
     var status: Status
     var headers: [(name: String, value: String)]
     var body: Data
-    // When true the connection is closed after this response is written.
+    // When true the connection is closed after this response is written. Set by
+    // HTTPConnection, which knows whether the client asked for keep-alive.
     var closeConnection: Bool
 
     // MARK: - Construction helpers
     static func text(_ status: Status,
                      body: String = "",
-                     contentType: String = "text/plain; charset=\"utf-8\"",
-                     closeConnection: Bool = false) -> HTTPResponse {
+                     contentType: String = "text/plain; charset=\"utf-8\"") -> HTTPResponse {
         HTTPResponse(status: status,
                      headers: [(name: "Content-Type", value: contentType)],
                      body: Data(body.utf8),
-                     closeConnection: closeConnection)
+                     closeConnection: false)
     }
 
     static func xml(_ body: String,
-                    status: Status = .ok,
-                    closeConnection: Bool = false) -> HTTPResponse {
+                    status: Status = .ok) -> HTTPResponse {
         HTTPResponse(status: status,
                      headers: [(name: "Content-Type",
                                 value: "text/xml; charset=\"utf-8\"")],
                      body: Data(body.utf8),
-                     closeConnection: closeConnection)
+                     closeConnection: false)
     }
 
     // MARK: - Serialization

@@ -100,6 +100,17 @@ actor SSDPResponder: Loggable {
     private var receivedMSearchCount = 0
     private var answeredSearchCount = 0
     private var lastDatagramAt: Date?
+    private var lastExternalDatagramAt: Date?
+    // When this group was started, and what it has announced. A line per
+    // announcement was three quarters of a month's log, so only the first one for
+    // each address is logged and the health report carries the running count.
+    private var startedAt = Date()
+    private var announcementCount = 0
+    private var lastLoggedLocation: String?
+    // How long hearing only this app's own traffic must last before it is reported
+    // as a fault. Other devices announce when they please: on a healthy home network
+    // the usual gap was ten minutes and the longest over three hours.
+    private static let externalSilenceGrace: TimeInterval = 1800
     private var httpPort: UInt16 = UInt16(Preferences.defaultServerPort)
     private var bootID: Int = Int(Date().timeIntervalSince1970)
 
@@ -473,6 +484,10 @@ actor SSDPResponder: Loggable {
         receivedMSearchCount = 0
         answeredSearchCount = 0
         lastDatagramAt = nil
+        lastExternalDatagramAt = nil
+        startedAt = Date()
+        announcementCount = 0
+        lastLoggedLocation = nil
         hasEscalated = false
         consecutiveSendFailures = 0
         // Not reset to .unknown: a restart is exactly when a revoked grant is most
@@ -667,14 +682,23 @@ actor SSDPResponder: Loggable {
             return
         }
 
-        let sinceLast = lastDatagramAt.map {
-            Date().timeIntervalSince($0).fixed(0) + "s ago"
-        } ?? "never"
+        let now = Date()
+        func ago(_ date: Date?) -> String {
+            date.map { now.timeIntervalSince($0).fixed(0) + "s ago" } ?? "never"
+        }
+        let sinceLast = ago(lastDatagramAt)
+        let sinceExternal = ago(lastExternalDatagramAt)
 
         let verdict: String
         var line: String
 
-        if externalDatagramCount == 0 {
+        if externalDatagramCount == 0,
+           now.timeIntervalSince(startedAt) < Self.externalSilenceGrace {
+            verdict = "DISCOVERY PENDING"
+            line = "\(verdict): this app's own multicast is looping back "
+                + "(\(receivedDatagramCount) datagram(s), last \(sinceLast)), and no "
+                + "other device has been heard yet. That is normal shortly after a start."
+        } else if externalDatagramCount == 0 {
             // The failure this app spent a long time unable to describe. Everything
             // the old report measured was nonzero and everything it said was
             // reassuring, because the traffic it was counting was this app's own
@@ -689,7 +713,8 @@ actor SSDPResponder: Loggable {
                 + "outbound announcements are being sent, so players can still find "
                 + "this server from its periodic ssdp:alive, but it is deaf to "
                 + "M-SEARCH and will therefore take up to one full announcement "
-                + "interval to appear rather than answering instantly. Check, in "
+                + "interval to appear rather than answering instantly. If no other "
+                + "UPnP device is switched on, this is expected. Otherwise check, in "
                 + "order: (1) a third-party firewall such as Little Snitch — inbound "
                 + "UDP to port 1900 and membership of 239.255.255.250 must be "
                 + "permitted; (2) the network itself — some Wi-Fi networks and VLAN "
@@ -700,16 +725,18 @@ actor SSDPResponder: Loggable {
             // of searches.
             verdict = "DISCOVERY NOTE"
             line = "\(verdict): inbound multicast is working "
-                + "(\(externalDatagramCount) datagram(s) from other devices, "
-                + "\(receivedDatagramCount) in total, last \(sinceLast)), but no "
+                + "(\(externalDatagramCount) datagram(s) from other devices, last "
+                + "\(sinceExternal); \(receivedDatagramCount) in total), but no "
                 + "M-SEARCH has arrived yet. That is normal if no player has looked "
                 + "for a media server since this app started."
         } else {
             verdict = initial ? "DISCOVERY OK" : "Discovery health"
             line = "\(verdict): \(receivedDatagramCount) datagram(s) received "
-                + "(\(externalDatagramCount) from other devices, last \(sinceLast)), "
+                + "(\(externalDatagramCount) from other devices, last \(sinceExternal)), "
                 + "\(receivedMSearchCount) M-SEARCH(es), \(answeredSearchCount) answered."
         }
+
+        line += " \(announcementCount) announcement(s) sent."
 
         // Counts alone are not health. Throughout the outage that motivated this,
         // every number on this line looked perfect while the server was advertising
@@ -785,6 +812,8 @@ actor SSDPResponder: Loggable {
 
     private func sendAlive() {
         guard let location = locationURL() else {
+            // So the announcement that follows an outage is logged again.
+            lastLoggedLocation = nil
             Self.log("Skipping ssdp:alive — no usable local IPv4 address.")
             return
         }
@@ -805,7 +834,13 @@ actor SSDPResponder: Loggable {
             """
             sendMulticast(message)
         }
-        Self.log("Sent ssdp:alive for \(advertisedTypes.count) notification types (LOCATION \(location)).")
+        announcementCount += 1
+        if location != lastLoggedLocation {
+            lastLoggedLocation = location
+            Self.log("Announcing \(location) with ssdp:alive (\(advertisedTypes.count) "
+                + "notification types, every \(Preferences.announceIntervalSeconds)s). "
+                + "Repeats are counted in the discovery report.")
+        }
     }
 
     private func sendByebye() async {
@@ -820,7 +855,12 @@ actor SSDPResponder: Loggable {
             CONFIGID.UPNP.ORG: 1\r
             \r\n
             """
-            await sendMulticastAwaiting(message)
+            guard await sendMulticastAwaiting(message) else {
+                Self.log("WARNING: gave up sending ssdp:byebye: the network did not "
+                    + "accept it within \(Self.goodbyeTimeout)s. Players may list this "
+                    + "server until their cached entry expires.")
+                return
+            }
         }
         Self.log("Sent ssdp:byebye for \(advertisedTypes.count) notification types.")
     }
@@ -828,17 +868,28 @@ actor SSDPResponder: Loggable {
     // Awaitable multicast send, used on the shutdown path where the caller must
     // know the datagram has actually been handed to the transport before tearing
     // the group down.
-    private func sendMulticastAwaiting(_ message: String) async {
-        guard let group else { return }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+    //
+    // Bounded. A group with no usable path holds its sends until one appears, so
+    // the completion may never come, and stopping, restarting on a new port, and
+    // renaming the server all wait here. Returns false when it gave up.
+    private func sendMulticastAwaiting(_ message: String) async -> Bool {
+        guard let group else { return false }
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            let resumeState = ResumeGuard()
             group.send(content: Data(message.utf8)) { error in
+                guard resumeState.tryResume() else { return }
                 if let error {
                     Self.log("WARNING: byebye send failed: \(error.localizedDescription)")
                 }
-                continuation.resume()
+                continuation.resume(returning: true)
+            }
+            queue.asyncAfter(deadline: .now() + Self.goodbyeTimeout) {
+                if resumeState.tryResume() { continuation.resume(returning: false) }
             }
         }
     }
+
+    private static let goodbyeTimeout: TimeInterval = 0.5
 
     // Appends a reply to the serial chain. Deliberately does not await the send:
     // holding the actor for the duration would block incoming datagrams, and the
@@ -985,8 +1036,10 @@ actor SSDPResponder: Loggable {
     private func noteMulticastSendResult(_ error: NWError?, summary: String,
                                          generation: UInt64) {
         // A send completing against a group that has been replaced says nothing
-        // about the health of the one now running.
-        guard generation == groupGeneration else { return }
+        // about the health of the one now running, and neither does one that stop()
+        // canceled: a network that was not accepting datagrams leaves a queue of
+        // them, and each came back as a failure of a server that had already quit.
+        guard generation == groupGeneration, group != nil else { return }
         guard let error else {
             if consecutiveSendFailures > 0 {
                 Self.log("Multicast sending recovered after \(consecutiveSendFailures) "
@@ -1061,7 +1114,10 @@ actor SSDPResponder: Loggable {
         let isSelfOriginated = headers[Self.heartbeatHeaderName.lowercased()] != nil
             || headers[SelfCheck.probeHeaderName.lowercased()] != nil
             || headers["usn"]?.contains(Preferences.serverUUID) == true
-        if !isSelfOriginated { externalDatagramCount += 1 }
+        if !isSelfOriginated {
+            externalDatagramCount += 1
+            lastExternalDatagramAt = lastDatagramAt
+        }
 
         // Only M-SEARCH is of interest. The group also receives every other
         // participant's NOTIFY traffic, which is ignored — LAN Stream is a server,

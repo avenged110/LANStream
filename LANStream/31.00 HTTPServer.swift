@@ -74,6 +74,8 @@ actor HTTPServer: Loggable {
 
     private var listener: NWListener?
     private var connections: [UUID: HTTPConnection] = [:]
+    // Which host each connection belongs to, so a full table can say who filled it.
+    private var connectionHosts: [UUID: String] = [:]
     private var boundPort: UInt16?
 
     // True between the listener reporting .ready and it being torn down or failing.
@@ -120,6 +122,8 @@ actor HTTPServer: Loggable {
     private struct PeerRecord {
         var sessionStartedAt: Date
         var lastAcceptedAt: Date
+        // Source port of the latest connection; see portContinuity.
+        var lastPort: UInt16?
         var connectionsThisSession: Int
         // Accept times inside the churn window, oldest first.
         var recentAccepts: [Date]
@@ -367,9 +371,10 @@ actor HTTPServer: Loggable {
 
     func stop() {
         for connection in connections.values {
-            Task { await connection.close() }
+            Task { await connection.close("the server is stopping") }
         }
         connections.removeAll()
+        connectionHosts.removeAll()
         lastStreamReport.removeAll()
         // Peer history describes a listener that no longer exists; keeping it would
         // report a spurious silence gap against the next one.
@@ -406,7 +411,9 @@ actor HTTPServer: Loggable {
             nwConnection.cancel()
             return
         }
-        noteAccept(from: nwConnection.endpoint)
+        let host = NetworkDescription.hostOnly(
+            NetworkDescription.describe(endpoint: nwConnection.endpoint))
+        noteAccept(from: nwConnection.endpoint, host: host)
 
         let id = UUID()
         let connection = HTTPConnection(
@@ -425,20 +432,23 @@ actor HTTPServer: Loggable {
                 Task { await self?.setStream(stream, for: streamID, sequence: sequence) }
             })
         connections[id] = connection
+        connectionHosts[id] = host
         Task { await connection.start() }
     }
 
     // Records one accepted connection against its peer and emits a line when the
     // peer's behavior crosses one of the two thresholds above. Called on every
     // accept, so it does no allocation beyond the peer's own small record.
-    private func noteAccept(from endpoint: NWEndpoint?) {
-        let peer = NetworkDescription.hostOnly(NetworkDescription.describe(endpoint: endpoint))
+    private func noteAccept(from endpoint: NWEndpoint, host peer: String) {
+        var port: UInt16?
+        if case .hostPort(_, let endpointPort) = endpoint { port = endpointPort.rawValue }
         let now = Date()
 
         guard var record = peerRecords[peer] else {
             if peerRecords.count >= Self.maxTrackedPeers { prunePeerRecords(before: now) }
             peerRecords[peer] = PeerRecord(sessionStartedAt: now,
                                            lastAcceptedAt: now,
+                                           lastPort: port,
                                            connectionsThisSession: 1,
                                            recentAccepts: [now],
                                            peakChurnThisSession: 1,
@@ -455,18 +465,12 @@ actor HTTPServer: Loggable {
         if silence >= Self.peerSilenceThreshold {
             if record.connectionsThisSession >= Self.peerSessionMinimumConnections {
                 let span = record.lastAcceptedAt.timeIntervalSince(record.sessionStartedAt)
-                Self.log("PEER SESSION ENDED: \(peer) went silent for "
-                    + silence.fixed(0)
-                    + "s and is connecting again now. The session before the gap ran "
+                Self.log("PEER SESSION: \(peer) is back after "
+                    + silence.fixed(0) + "s of silence. Before it: "
                     + "\(record.connectionsThisSession) connection(s) over "
-                    + span.fixed(0)
-                    + "s, peaking at \(record.peakChurnThisSession) connection(s) per "
-                    + "\(Int(Self.churnWindow))s. This line is a bookmark, not a "
-                    + "fault: a client that pauses browsing produces it just as a "
-                    + "client that crashed and rebooted does. What it gives is the "
-                    + "exact boundary of the gap and the shape of the activity that "
-                    + "ran into it, so the requests immediately above are known to be "
-                    + "the last ones that peer handled before it stopped.")
+                    + span.fixed(0) + "s, peak \(record.peakChurnThisSession) per "
+                    + "\(Int(Self.churnWindow))s. "
+                    + Self.portContinuity(from: record.lastPort, to: port))
             }
             record.sessionStartedAt = now
             record.connectionsThisSession = 0
@@ -475,6 +479,7 @@ actor HTTPServer: Loggable {
         }
 
         record.lastAcceptedAt = now
+        record.lastPort = port
         record.connectionsThisSession += 1
         record.recentAccepts.append(now)
         let windowStart = now.addingTimeInterval(-Self.churnWindow)
@@ -501,6 +506,25 @@ actor HTTPServer: Loggable {
         peerRecords[peer] = record
     }
 
+    // What a peer's source ports say about the gap between two connections.
+    //
+    // A small device hands ports out in sequence, so picking up where it left off
+    // means it was running the whole time, while landing somewhere unrelated is what
+    // a reboot looks like. This is the only sign of a player's restart that reaches
+    // this end of the wire. A clue rather than proof: some systems randomize ports.
+    private static func portContinuity(from old: UInt16?, to new: UInt16?) -> String {
+        guard let old, let new else { return "Source ports unknown." }
+        let advance = Int(new) - Int(old)
+        let ports = "Source port \(old) → \(new): "
+        return (0...portContinuityLimit).contains(advance)
+            ? ports + "in sequence, so it kept running."
+            : ports + "not in sequence, so it may have restarted (a player that froze "
+                + "and was power-cycled looks like this)."
+    }
+
+    // How far a port may advance during a gap and still count as the same sequence.
+    private static let portContinuityLimit = 64
+
     // Drops peers that have been silent far longer than a session gap. Only runs
     // when the table is full, which on any ordinary network is never.
     private func prunePeerRecords(before now: Date) {
@@ -510,6 +534,7 @@ actor HTTPServer: Loggable {
 
     private func removeConnection(_ id: UUID) {
         connections.removeValue(forKey: id)
+        connectionHosts.removeValue(forKey: id)
         lastStreamReport.removeValue(forKey: id)
         // A connection that dies mid-transfer must not leave a phantom stream
         // behind, or the quit prompt would keep warning about a film nobody is
@@ -559,13 +584,10 @@ actor HTTPServer: Loggable {
     // rather than only reporting that it is full.
     private func peerSummary() -> String {
         var counts: [String: Int] = [:]
-        for stream in streams.values { counts[stream.peer, default: 0] += 1 }
-        let streaming = counts.isEmpty
-            ? "none streaming"
-            : counts.map { "\($0.key)×\($0.value)" }.sorted().joined(separator: ", ")
-        return "\(connections.count) open, \(streaming)"
+        for host in connectionHosts.values { counts[host, default: 0] += 1 }
+        return counts.map { "\($0.key)×\($0.value)" }.sorted().joined(separator: ", ")
+            + ", \(streams.count) streaming"
     }
-
 }
 
 // MARK: - ResumeGuard

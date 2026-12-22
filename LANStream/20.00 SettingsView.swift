@@ -459,10 +459,12 @@ final class SanitizingFormatter: Formatter {
         // Nothing was removed: accept the edit untouched.
         if filtered == proposed { return true }
 
-        let removedCount = proposed.count - filtered.count
+        // UTF-16 lengths, because that is what NSRange counts in.
+        let filteredLength = filtered.utf16.count
+        let removedCount = proposed.utf16.count - filteredLength
         unsafe partialStringPtr.pointee = filtered as NSString
         if let proposedSelRangePtr = unsafe proposedSelRangePtr {
-            let location = max(0, min(filtered.count,
+            let location = max(0, min(filteredLength,
                                       unsafe proposedSelRangePtr.pointee.location - removedCount))
             unsafe proposedSelRangePtr.pointee = NSRange(location: location, length: 0)
         }

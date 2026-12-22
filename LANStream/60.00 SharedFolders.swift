@@ -149,10 +149,14 @@ struct SharedFolder: Codable, Equatable, Hashable, Identifiable, Sendable {
                     // is what makes creating the replacement possible — so the next
                     // launch does not have to.
                     var refreshed = self
-                    refreshed.bookmarkData = Self.makeBookmark(for: url)
+                    // A stale bookmark that still resolves is worth more than none, so
+                    // the old one is kept if its replacement cannot be made.
+                    let regenerated = Self.makeBookmark(for: url)
+                    refreshed.bookmarkData = regenerated ?? bookmarkData
                     refreshed.lastKnownPath = resolvedPath
-                    Logger.log("Bookmark for \(tag) was stale and has been regenerated "
-                        + "at \(resolvedPath).", cName: "[SharedFolder]")
+                    Logger.log("Bookmark for \(tag) was stale and "
+                        + (regenerated == nil ? "could not be" : "has been")
+                        + " regenerated at \(resolvedPath).", cName: "[SharedFolder]")
                     guard Self.isReachableDirectory(url) else {
                         access.relinquish(reason: "the folder is not readable after a "
                             + "stale-bookmark refresh")
@@ -188,11 +192,15 @@ struct SharedFolder: Codable, Equatable, Hashable, Identifiable, Sendable {
             } catch {
                 // Fall through to the path-based attempt below.
                 hadUnusableBookmark = true
-                Logger.log("ERROR: Bookmark resolution failed for \(tag) "
-                    + "(last known at \(lastKnownPath)): "
-                    + "\(FileAccessDiagnosis.describe(error)). Falling back to the "
-                    + "stored path, and rebuilding the bookmark if that works.",
-                           cName: "[SharedFolder]")
+                // Expected while a drive is unplugged or has yet to mount at login,
+                // and reported once below rather than as an error here.
+                if absentVolumeName == nil {
+                    Logger.log("ERROR: Bookmark resolution failed for \(tag) "
+                        + "(last known at \(lastKnownPath)): "
+                        + "\(FileAccessDiagnosis.describe(error)). Falling back to the "
+                        + "stored path, and rebuilding the bookmark if that works.",
+                               cName: "[SharedFolder]")
+                }
             }
         }
 
@@ -207,7 +215,11 @@ struct SharedFolder: Codable, Equatable, Hashable, Identifiable, Sendable {
         // permitted to reach" are the same symptom here and very different problems.
         let fallbackURL = URL(filePath: lastKnownPath, directoryHint: .isDirectory)
         guard Self.isReachableDirectory(fallbackURL) else {
-            if SandboxEnvironment.isSandboxed {
+            if let absentVolumeName {
+                Logger.log("\(tag) is on the volume '\(absentVolumeName)', which is not "
+                    + "mounted. Nothing needs fixing in this app: the folder comes back by "
+                    + "itself when the volume does.", cName: "[SharedFolder]")
+            } else if SandboxEnvironment.isSandboxed {
                 Logger.log("\(tag) has no usable bookmark and its stored path "
                     + "(\(lastKnownPath)) cannot be read directly. Inside the sandbox "
                     + "that is expected rather than surprising: a path alone carries no "
@@ -273,6 +285,17 @@ struct SharedFolder: Codable, Equatable, Hashable, Identifiable, Sendable {
         return Resolution(url: scopedURL, refreshedEntry: refreshed, access: access)
     }
 
+    // The volume this folder was last seen on, when that volume is not mounted now.
+    // Separates a drive that is simply absent from an entry that needs repair.
+    private var absentVolumeName: String? {
+        let components = URL(filePath: lastKnownPath).pathComponents
+        guard components.count >= 3, components[1] == "Volumes" else { return nil }
+        let mounted = FileManager.default.mountedVolumeURLs(
+            includingResourceValuesForKeys: nil, options: []) ?? []
+        return mounted.contains { $0.pathComponents == Array(components.prefix(3)) }
+            ? nil : components[2]
+    }
+
     // "Reachable" has to mean READABLE, not merely present.
     //
     // fileExists alone was enough before the sandbox and is actively misleading
@@ -301,7 +324,7 @@ struct SharedFolder: Codable, Equatable, Hashable, Identifiable, Sendable {
         } catch {
             let code = (error as? Errno) ?? Errno(rawValue: errno)
             Logger.log("Directory \(path) exists but cannot be opened for reading "
-                + "(errno \(code.rawValue) \(code))). Treating it as "
+                + "(errno \(code.rawValue) \(code)). Treating it as "
                 + "unreachable, because a folder this app cannot read would otherwise be "
                 + "advertised to players as an empty one.",
                        cName: "[SharedFolder]")
@@ -408,8 +431,8 @@ final class FolderStore: Loggable {
             // thread in response to a button press, and an offline network mount
             // would otherwise stall the open panel's completion for the whole mount
             // timeout. A stale comparison is an acceptable price; the worst case is
-            // that a nested folder slips through while its drive is offline, and the
-            // next rescan simply publishes both.
+            // that a nested folder slips through while its drive is offline, and
+            // ContentIndex then publishes only the outer one and logs why.
             let existingURL = (resolvedURLs[existing.id]
                 ?? URL(filePath: existing.lastKnownPath, directoryHint: .isDirectory))
                 .resolvingSymlinksInPath().standardizedFileURL
@@ -571,8 +594,11 @@ final class FolderStore: Loggable {
     private func installScopes(from outcome: ResolutionOutcome) {
         for (id, incoming) in outcome.scopes {
             if let previous = activeScopes[id], previous !== incoming {
-                previous.relinquish(reason: "superseded by a fresh grant from this "
-                    + "resolution round")
+                previous.relinquishSuperseded()
+            } else if incoming.wasGranted {
+                Self.log("Security scope ACQUIRED for '\(incoming.displayName)' "
+                    + "(\(SecurityScopedAccess.shortID(id))) at "
+                    + "\(incoming.url.path(percentEncoded: false)).")
             }
             activeScopes[id] = incoming
         }

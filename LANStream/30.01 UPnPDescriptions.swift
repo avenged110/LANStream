@@ -96,7 +96,7 @@ enum UPnP {
     // URLBase (or against the request URL), and a mismatch — for example advertising
     // a different interface's address than the one the request arrived on — is a
     // classic cause of "device appears but browsing returns nothing" on multi-homed
-    // machines. HTTPListener therefore derives this per request.
+    // machines. HTTPConnection therefore derives this per request.
     // 'iconList' is the <iconList> element, passed in rather than referenced
     // directly so this file stays what its header says it is — static text — and so
     // a caller with no icons to offer can supply an empty string.

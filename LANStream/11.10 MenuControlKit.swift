@@ -1,92 +1,84 @@
 // MARK: - MenuControlKit.swift
 // Copyright © 2026 avenged110.
 // SPDX-License-Identifier: GPL-3.0-only
-//
-// STANDARDIZED MENU-BAR APPLET CONTROLLER — describe the status item and the menu,
-// hand it over, done.
-//
-// The unified successor to the four `StatusMenuController.swift` copies in LAN Stream,
-// Toggler, Process Elimination and Ethernet Status, and to the SF Symbol cache those
-// applets each reimplemented. All four controllers were the same object — a
-// `@MainActor NSObject` owning an `NSStatusItem` with a template SF Symbol, an
-// `autoenablesItems = false` menu built from a local `item(title:action:key:)` helper,
-// preference-backed checkmark rows reconciled on open, a Settings…/About…/Quit tail, and
-// a synchronous termination path that pulls the status item — differing in which rows
-// they carried and how dynamic those rows were.
-//
-// WIRING IT UP
-// ────────────
-//   private lazy var menu = MenuController(.init(
-//       appName: "Toggler",
-//       icon: { .symbol(.menuBar("antenna.radiowaves.left.and.right", weight: .bold),
-//                       fallbackTitle: "Toggler") },
-//       elements: { [weak self] in
-//           guard let self else { return [] }
-//           return [
-//               .header("Upon Sleep While Undocked:"),
-//               .toggle(id: "wifiSleep", title: "Disable Wi-Fi", key: "z",
-//                       isOn: { Preferences.disableWiFiDuringSleep },
-//                       setOn: { Preferences.disableWiFiDuringSleep = $0 }),
-//               .separator,
-//               .action(id: "settings", title: "Settings…", key: ",") {
-//                   self.settings.open()
-//               },
-//               .separator,
-//               .about(title: "About Toggler…") { NSApp.orderFrontStandardAboutPanel(nil) },
-//               .separator,
-//               .quit(title: "Quit Toggler"),
-//           ]
-//       }))
-//
-//   menu.install()                            // at launch
-//   menu.prepareForTerminationSynchronously() // in applicationWillTerminate
-//
-// THE ONE MODEL THAT COVERS ALL FOUR
-// ──────────────────────────────────
-// `elements` is a closure re-evaluated on every `menuWillOpen`. That is already what
-// LAN Stream does (it calls `menu.removeAllItems()` and rebuilds), and it is what the
-// other three approximate with a build-once menu plus a reconcile pass on open. Making it
-// the single model means a row that appears conditionally, a checkmark that tracks a
-// preference, and a row whose title includes live state are all just the closure returning
-// something different — no insert/remove bookkeeping, no separator-pair tracking, no
-// `updateCheckmarksFromPreferences()`.
-//
-// Rebuilding does NOT discard custom views: `.custom` caches its `NSView` by id and
-// reuses it across rebuilds, calling `update` on each open. That preserves Ethernet
-// Status's persistent `StatusSectionView`, which is updated in place rather than rebuilt.
-//
-// TWO CONSEQUENCES WORTH KNOWING BEFORE MIGRATING
-// ───────────────────────────────────────────────
-// 1. `NSMenuItem` references do not survive a rebuild. Toggler and Process Elimination
-//    both vend live items to a permission controller (`bluetoothItems`, `aqItems`) which
-//    reaches in to set `isEnabled` and a warning glyph from outside the menu. Those
-//    accessors have to go: express the same thing as `isEnabled:` and `symbolName:` on the
-//    element, computed from the permission state inside the `elements` closure, which is
-//    re-read on every open. Holding an item and mutating it later would silently affect an
-//    object no longer in the menu.
-// 2. Handlers outlive the open. The per-element closures are retained until the next
-//    rebuild, so one capturing its owner strongly forms a cycle through this controller —
-//    harmless while both live for the app's lifetime, and broken by
-//    `prepareForTerminationSynchronously()`, but capture `[weak self]` in `elements` and
-//    let the per-element closures inherit that unwrapped reference.
+/// Drop-in menu-bar applet controller: an NSStatusItem and its drop-down menu, described as
+/// values and rebuilt on every open, plus a cached SF Symbol loader.
+///
+/// STANDARDIZED MENU-BAR APPLET CONTROLLER — describe the status item and the menu,
+/// hand it over, done.
+///
+/// A `@MainActor NSObject` owning an `NSStatusItem` with a template SF Symbol and an
+/// `autoenablesItems = false` menu: action rows, preference-backed checkmark rows, info and
+/// detail lines, lazy submenus, custom-view rows, a Settings…/About…/Quit tail, and a
+/// synchronous termination path that pulls the status item. Which rows an applet carries,
+/// and how dynamic they are, is all in the value it hands over.
+///
+/// WIRING IT UP
+/// ────────────
+///   private lazy var menu = MenuController(.init(
+///       appName: "MyApp",
+///       icon: { .symbol(.menuBar("antenna.radiowaves.left.and.right", weight: .bold),
+///                       fallbackTitle: "MyApp") },
+///       elements: { [weak self] in
+///           guard let self else { return [] }
+///           return [
+///               .header("Upon Sleep While Undocked:"),
+///               .toggle(id: "wifiSleep", title: "Disable Wi-Fi", key: "z",
+///                       isOn: { Preferences.disableWiFiDuringSleep },
+///                       setOn: { Preferences.disableWiFiDuringSleep = $0 }),
+///               .separator,
+///               .action(id: "settings", title: "Settings…", key: ",") {
+///                   self.settings.open()
+///               },
+///               .separator,
+///               .about(title: "About MyApp…") { NSApp.orderFrontStandardAboutPanel(nil) },
+///               .separator,
+///               .quit(title: "Quit MyApp"),
+///           ]
+///       }))
+///
+///   menu.install()                            // at launch
+///   menu.prepareForTerminationSynchronously() // in applicationWillTerminate
+///
+/// ONE MODEL: REBUILD ON EVERY OPEN
+/// ────────────────────────────────
+/// `elements` is a closure re-evaluated each time the menu opens, and the menu is rebuilt
+/// from what it returns. That single model means a row that appears conditionally, a checkmark that tracks a
+/// preference, and a row whose title includes live state are all just the closure returning
+/// something different — no insert/remove bookkeeping, no separator-pair tracking, no
+/// `updateCheckmarksFromPreferences()`.
+///
+/// Rebuilding does NOT discard custom views: `.custom` caches its `NSView` by id and
+/// reuses it across rebuilds, calling `update` on each open, so a persistent status view is
+/// updated in place rather than rebuilt.
+///
+/// TWO CONSEQUENCES WORTH KNOWING
+/// ──────────────────────────────
+/// 1. `NSMenuItem` references do not survive a rebuild, so nothing outside the menu can
+///    hold an item and reach in to set `isEnabled` or a warning glyph. Express the same thing as `isEnabled:` and `symbolName:` on the
+///    element, computed from the permission state inside the `elements` closure, which is
+///    re-read on every open. Holding an item and mutating it later would silently affect an
+///    object no longer in the menu.
+/// 2. Handlers outlive the open. The per-element closures are retained until the next
+///    rebuild, so one capturing its owner strongly forms a cycle through this controller —
+///    harmless while both live for the app's lifetime, and broken by
+///    `prepareForTerminationSynchronously()`, but capture `[weak self]` in `elements` and
+///    let the per-element closures inherit that unwrapped reference.
 
 import Cocoa
 
 // MARK: - Symbol Cache
-//
-// Cached, configured SF Symbol glyphs — system or private (CoreGlyphsPrivate).
-//
-// It lives here rather than in a file of its own because every use of it is a menu-bar
-// icon or a glyph inside a menu item. Ethernet Status had it as a real type; Toggler and
-// Process Elimination had a cut-down `static func symbolImage(named:pointSize:weight:scale:)`
-// duplicated verbatim between them, with no caching at all; LAN Stream built a fresh
-// `NSImage(systemSymbolName:)` on every menu open. This is the full version, and
-// `MenuController` routes every glyph it draws through it.
-//
-//   SymbolCache.shared.image(named: "ethernet", pointSize: 13, weight: .semibold,
-//                            scale: .medium, isPrivate: true)
-//   SymbolCache.shared.image(symbol, alpha: 0.25)
-//   SymbolCache.shared.prewarm([.menuBar("network"), .menuBar("network.slash")])
+///
+/// Cached, configured SF Symbol glyphs — system or private (CoreGlyphsPrivate).
+///
+/// It lives here rather than in a file of its own because every use of it is a menu-bar
+/// icon or a glyph inside a menu item. `MenuController` routes every glyph it draws
+/// through it, so a menu rebuilt on every open never re-resolves the same symbol.
+///
+///   SymbolCache.shared.image(named: "ethernet", pointSize: 13, weight: .semibold,
+///                            scale: .medium, isPrivate: true)
+///   SymbolCache.shared.image(symbol, alpha: 0.25)
+///   SymbolCache.shared.prewarm([.menuBar("network"), .menuBar("network.slash")])
 
 /// One symbol's full parameter set — a cache key, a prewarm request, and the argument to
 /// `MenuBarIcon`, all in one value.
@@ -140,36 +132,39 @@ public struct SymbolSpec: Hashable, Sendable {
     }
 }
 
-/// `@MainActor` makes the compiler enforce what was previously an undocumented "all
-/// callers happen to be on main" invariant. Every existing call site already qualified.
+/// `@MainActor`: every caller is on the main thread, and the compiler enforces it.
 @MainActor
 public final class SymbolCache {
     public static let shared = SymbolCache()
 
-    // A plain dictionary rather than NSCache. The set of symbols an applet uses is small
-    // and entirely known at launch (all of it prewarmed), so eviction is pure downside:
-    // an NSCache can drop a glyph under memory pressure and pay to rebuild it during the
-    // very redraw that pressure made expensive. `clearCache()` covers the cases —
-    // appearance change, deliberate purge — where eviction is actually wanted.
+    /// A plain dictionary rather than NSCache. The set of symbols an applet uses is small
+    /// and entirely known at launch (all of it prewarmed), so eviction is pure downside:
+    /// an NSCache can drop a glyph under memory pressure and pay to rebuild it during the
+    /// very redraw that pressure made expensive.
     private var cache: [String: NSImage] = [:]
 
-    // Separate cache for alpha-composited variants, so `image(_:alpha:)` does not allocate
-    // a new NSImage on every call — e.g. on each network-state update, when the menu-bar
-    // icon is redrawn in its dimmed disconnected state.
-    //
-    // The source image is retained alongside the result. The key incorporates the source's
-    // ObjectIdentifier, which is unique only among LIVE objects: had the cache held the
-    // result alone, a released source image's address could be reused by a different
-    // NSImage, and that unrelated image would then hit this cache and be drawn with the
-    // previous symbol's pixels. Every caller today passes an image owned by `cache` above
-    // and is already safe; retaining the source makes that a property of this type rather
-    // than of its callers' habits.
+    /// Specs that did not resolve on this system — a private glyph whose bundle moved, a
+    /// symbol newer than this OS. Remembered so an icon refreshed on every observed change
+    /// does not repeat the failed lookup each time.
+    private var missing: Set<String> = []
+
+    /// Separate cache for alpha-composited variants, so `image(_:alpha:)` does not allocate
+    /// a new NSImage on every call — e.g. on each network-state update, when the menu-bar
+    /// icon is redrawn in its dimmed disconnected state.
+    ///
+    /// The source image is retained alongside the result. The key incorporates the source's
+    /// ObjectIdentifier, which is unique only among LIVE objects: had the cache held the
+    /// result alone, a released source image's address could be reused by a different
+    /// NSImage, and that unrelated image would then hit this cache and be drawn with the
+    /// previous symbol's pixels. Every caller today passes an image owned by `cache` above
+    /// and is already safe; retaining the source makes that a property of this type rather
+    /// than of its callers' habits.
     private var alphaCache: [String: (source: NSImage, result: NSImage)] = [:]
 
     private init() {}
 
-    /// The private SF Symbols bundle, for glyphs with no public equivalent (Ethernet
-    /// Status's `ethernet` menu-bar icon). Resolved once; nil on a system where the path
+    /// The private SF Symbols bundle, for glyphs with no public equivalent (such as
+    /// `ethernet`). Resolved once; nil on a system where the path
     /// has moved, in which case `isPrivate` lookups return nil and the caller falls back.
     private static let coreGlyphsBundle: Bundle? = Bundle(
         path: "/System/Library/PrivateFrameworks/SFSymbols.framework/Versions/A/Resources/CoreGlyphsPrivate.bundle")
@@ -191,15 +186,22 @@ public final class SymbolCache {
     public func image(_ spec: SymbolSpec) -> NSImage? {
         let key = spec.cacheKey
         if let cached = cache[key] { return cached }
+        if missing.contains(key) { return nil }
 
         let base: NSImage?
         if spec.isPrivate {
-            guard let bundle = Self.coreGlyphsBundle else { return nil }
+            guard let bundle = Self.coreGlyphsBundle else {
+                missing.insert(key)
+                return nil
+            }
             base = NSImage(symbolName: spec.name, bundle: bundle, variableValue: 0.0)
         } else {
             base = NSImage(systemSymbolName: spec.name, accessibilityDescription: nil)
         }
-        guard var symbol = base else { return nil }
+        guard var symbol = base else {
+            missing.insert(key)
+            return nil
+        }
 
         var configuration: NSImage.SymbolConfiguration?
         if let pointSize = spec.pointSize, let weight = spec.weight {
@@ -213,8 +215,8 @@ public final class SymbolCache {
             symbol = configured
         }
 
-        // Template images are tinted by AppKit to match the menu bar's appearance, which is
-        // what makes a status icon follow light/dark mode and the menu's highlight state.
+        /// Template images are tinted by AppKit to match the menu bar's appearance, which is
+        /// what makes a status icon follow light/dark mode and the menu's highlight state.
         symbol.isTemplate = true
         cache[key] = symbol
         return symbol
@@ -227,21 +229,21 @@ public final class SymbolCache {
         guard let symbol else { return nil }
         guard alpha < 1.0 else { return symbol }
 
-        // `ObjectIdentifier` directly, not its `hashValue`: the identifier wraps a pointer
-        // and is unique per live object, whereas a derived hash could collide.
+        /// `ObjectIdentifier` directly, not its `hashValue`: the identifier wraps a pointer
+        /// and is unique per live object, whereas a derived hash could collide.
         let key = "\(ObjectIdentifier(symbol))|a:\(alpha)"
         if let cached = alphaCache[key] { return cached.result }
 
         var size = symbol.size
         if size.width <= 0 || size.height <= 0 { size = NSSize(width: 16, height: 16) }
 
-        // `NSImage(size:flipped:drawingHandler:)` rather than `lockFocus()`/`unlockFocus()`,
-        // which are deprecated and capture the drawing at a single backing scale factor.
+        /// `NSImage(size:flipped:drawingHandler:)` rather than `lockFocus()`/`unlockFocus()`,
+        /// which are deprecated and capture the drawing at a single backing scale factor.
         let output = NSImage(size: size, flipped: false) { rect in
             NSGraphicsContext.current?.imageInterpolation = .high
-            // For a template mask, white is the opaque region. Filling with white at the
-            // requested alpha and then drawing the symbol with `.destinationIn` uses the
-            // symbol's own alpha as a mask, yielding a faded tint rather than a faded fill.
+            /// For a template mask, white is the opaque region. Filling with white at the
+            /// requested alpha and then drawing the symbol with `.destinationIn` uses the
+            /// symbol's own alpha as a mask, yielding a faded tint rather than a faded fill.
             NSColor.white.withAlphaComponent(alpha).setFill()
             rect.fill()
             symbol.draw(in: rect, from: .zero, operation: .destinationIn, fraction: 1.0)
@@ -257,24 +259,6 @@ public final class SymbolCache {
     public func prewarm(_ specs: [SymbolSpec]) {
         for spec in specs { _ = image(spec) }
     }
-
-    /// Convenience for a run of symbols sharing one configuration.
-    public func prewarm(names: [String],
-                        pointSize: CGFloat? = nil,
-                        weight: NSFont.Weight? = nil,
-                        scale: NSImage.SymbolScale? = nil,
-                        isPrivate: Bool = false) {
-        prewarm(names.map {
-            SymbolSpec(name: $0, pointSize: pointSize, weight: weight,
-                       scale: scale, isPrivate: isPrivate)
-        })
-    }
-
-    /// Drops every cached image. For an appearance change or a deliberate purge.
-    public func clearCache() {
-        cache.removeAll(keepingCapacity: true)
-        alphaCache.removeAll(keepingCapacity: true)
-    }
 }
 
 // MARK: - Menu Bar Icon
@@ -282,11 +266,11 @@ public final class SymbolCache {
 /// What the status item's button displays.
 @MainActor
 public struct MenuBarIcon {
-    /// Nil renders `fallbackTitle` as text instead — the behavior Toggler and Process
-    /// Elimination fall back to when a glyph cannot be resolved.
+    /// Nil renders `fallbackTitle` as text instead, as does a glyph that cannot be
+    /// resolved.
     public var symbol: SymbolSpec?
-    /// A second symbol tried when `symbol` fails to resolve. Ethernet Status needs this:
-    /// its primary glyph comes from the private CoreGlyphs bundle, which may not exist.
+    /// A second symbol tried when `symbol` fails to resolve — for a primary glyph from
+    /// the private CoreGlyphs bundle, which may not exist.
     public var fallbackSymbol: SymbolSpec?
     /// Text shown when no symbol resolves.
     public var fallbackTitle: String?
@@ -326,7 +310,7 @@ public struct MenuBarIcon {
 
 // MARK: - Menu Elements
 
-/// One row of the menu. Every row kind the four applets used is here.
+/// One row of the menu.
 @MainActor
 public enum MenuElement {
     /// A plain command row.
@@ -346,15 +330,15 @@ public enum MenuElement {
 
 /// Where an inline glyph sits relative to the row's text.
 public enum MenuGlyphPlacement: Sendable {
-    /// Glyph, space, then the text — LAN Stream's "Actively streaming" shape.
+    /// Glyph, space, then the text — a status line such as "Actively streaming".
     case leading
-    /// Text, space, then the glyph — the trailing warning triangle Toggler and Process
-    /// Elimination append to a row whose permission has been denied.
+    /// Text, space, then the glyph — such as a trailing warning triangle on a row whose
+    /// permission has been denied.
     case trailing
 }
 
 /// A command row. `symbolName` renders a glyph inline in the title; `leadingSymbolName`
-/// sets the item's own image well instead, which is what LAN Stream's warning rows use.
+/// sets the item's own image well instead (a leading warning glyph, say).
 @MainActor
 public struct MenuActionSpec {
     public var id: String
@@ -373,8 +357,8 @@ public struct MenuActionSpec {
 ///
 /// `isOn` is re-read on every menu open, which is what makes an external change to the
 /// preference show up without any explicit reconcile pass. `willChange` runs before the
-/// write and can veto it by returning false — the shape Toggler and Process Elimination
-/// use to demand a Bluetooth or Automation permission before letting a row turn on.
+/// write and can veto it by returning false — to demand a Bluetooth or Automation permission
+/// before letting a row turn on, for example.
 @MainActor
 public struct MenuToggleSpec {
     public var id: String
@@ -393,9 +377,9 @@ public struct MenuToggleSpec {
 /// `indent` shifts it right, for a detail line beneath a heading.
 ///
 /// The indent is a paragraph-style head indent rather than leading spaces, so it is exact
-/// and survives truncation. This is what replaces the hand-built `NSView` detail rows in
-/// Ethernet Status's Interfaces submenu — see `MenuCustomSpec` for why a custom view is
-/// the wrong tool for content that varies per build.
+/// and survives truncation. Use it rather than a hand-built `NSView` detail row — see
+/// `MenuCustomSpec` for why a custom view is the wrong tool for content that varies per
+/// build.
 @MainActor
 public struct MenuInfoSpec {
     public var text: String
@@ -409,8 +393,8 @@ public struct MenuInfoSpec {
 /// A submenu built lazily on expansion, per `NSMenuDelegate.menuNeedsUpdate`.
 ///
 /// Building on expansion rather than on every open matters when the contents are
-/// expensive: Ethernet Status's Interfaces submenu runs an `SCDynamicStore` pass and a
-/// `getifaddrs` walk, which should not be paid by a user who opens the menu to click Quit.
+/// expensive — an `SCDynamicStore` pass and a `getifaddrs` walk, say — which should not be
+/// paid by a user who opens the menu to click Quit.
 @MainActor
 public struct MenuSubmenuSpec {
     public var id: String
@@ -423,7 +407,7 @@ public struct MenuSubmenuSpec {
 ///
 /// `make` is called once per id for the controller's lifetime and the view is reused on
 /// every rebuild; `update` runs on each menu open. This is what keeps a live status view
-/// (Ethernet Status's `StatusSectionView`) a single long-lived object that is updated in
+/// a single long-lived object that is updated in
 /// place, rather than something rebuilt from scratch whenever the menu opens.
 ///
 /// USE A FIXED SET OF IDS. Because views are cached and never evicted, minting an id per
@@ -553,26 +537,19 @@ public struct MenuControllerConfiguration {
     /// construction. The icon's own symbols are prewarmed automatically.
     public var prewarmSymbols: [SymbolSpec]
 
-    /// Raise the app to `.regular` while a window is open and drop back to `.accessory`
-    /// when it closes, so a menu-bar-only app's window gets a Dock tile and a menu bar for
-    /// as long as it is up. Toggler does this around its Settings window; drive it with
-    /// `beginWindowSession()` / `endWindowSession()`.
-    public var managesActivationPolicy: Bool
 
     public init(appName: String,
                 icon: @escaping () -> MenuBarIcon,
                 elements: @escaping () -> [MenuElement],
                 observing: (() -> Void)? = nil,
                 willOpen: (() -> Void)? = nil,
-                prewarmSymbols: [SymbolSpec] = [],
-                managesActivationPolicy: Bool = false) {
+                prewarmSymbols: [SymbolSpec] = []) {
         self.appName = appName
         self.icon = icon
         self.elements = elements
         self.observing = observing
         self.willOpen = willOpen
         self.prewarmSymbols = prewarmSymbols
-        self.managesActivationPolicy = managesActivationPolicy
     }
 }
 
@@ -608,24 +585,16 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
         return cache
     }()
 
-    private var isTerminating = false
-    private var openWindowCount = 0
-
     /// `applyIcon` runs on every observed change and every menu open, so a symbol this OS
     /// does not have would otherwise write a line to the log on each one.
     private var didWarnAboutMissingGlyph = false
 
-    private var observationTask: Task<Void, Never>?
+    /// Cleared by teardown, which stops the observation from re-arming.
+    private var isObserving = false
 
     public init(_ configuration: MenuControllerConfiguration) {
         self.configuration = configuration
         super.init()
-    }
-
-    // `isolated` runs deinit on the main actor (SE-0371, macOS 15.4+), so it can reach
-    // `observationTask` directly — no `nonisolated(unsafe)` mirror is needed.
-    isolated deinit {
-        observationTask?.cancel()
     }
 
     // MARK: Installation
@@ -639,8 +608,8 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
         SymbolCache.shared.prewarm([icon.symbol, icon.fallbackSymbol].compactMap { $0 })
 
         let menu = NSMenu()
-        // AppKit's automatic enabling asks the responder chain to validate every item; with
-        // targets wired explicitly here, that only produces spuriously grayed-out rows.
+        /// AppKit's automatic enabling asks the responder chain to validate every item; with
+        /// targets wired explicitly here, that only produces spuriously grayed-out rows.
         menu.autoenablesItems = false
         menu.delegate = self
         self.menu = menu
@@ -654,22 +623,10 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
         log("\(configuration.appName) status item installed.")
     }
 
-    /// The status item's button, for the rare case that needs it directly (positioning a
-    /// popover, reading its window).
-    public var statusButton: NSStatusBarButton? { statusItem?.button }
-
     /// Re-reads the icon closure and applies the result. Called automatically on menu open
     /// and whenever an observed property changes.
     public func refreshIcon() {
         applyIcon(configuration.icon())
-    }
-
-    /// Rebuilds the menu's contents now, rather than waiting for the next open. Rarely
-    /// needed — the menu cannot be visible and stale at the same time — but available for
-    /// a change that must be reflected in an already-open menu.
-    public func refreshMenu() {
-        guard let menu else { return }
-        rebuild(menu)
     }
 
     // MARK: Icon
@@ -680,26 +637,31 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
         let resolved = icon.symbol.flatMap { SymbolCache.shared.image($0) }
             ?? icon.fallbackSymbol.flatMap { SymbolCache.shared.image($0) }
 
+        /// Each property is written only when it changes. This runs on every observed
+        /// change, and an identical write can still redraw the menu bar item.
         if let resolved {
-            button.image = SymbolCache.shared.image(resolved, alpha: icon.alpha)
-            button.title = ""
+            let image = SymbolCache.shared.image(resolved, alpha: icon.alpha)
+            if button.image !== image { button.image = image }
+            if !button.title.isEmpty { button.title = "" }
         } else if let fallbackTitle = icon.fallbackTitle {
-            // No glyph resolved — a private-bundle symbol on a system that moved it, or a
-            // system symbol newer than this OS. Text beats an empty status item.
-            button.image = nil
-            button.title = fallbackTitle
+            /// No glyph resolved — a private-bundle symbol on a system that moved it, or a
+            /// system symbol newer than this OS. Text beats an empty status item.
+            if button.image != nil { button.image = nil }
+            if button.title != fallbackTitle { button.title = fallbackTitle }
         } else if !didWarnAboutMissingGlyph {
             didWarnAboutMissingGlyph = true
             log("No glyph available for the status item.", level: .warning)
         }
 
-        // The description is set on the BUTTON, not on the image. `SymbolCache` vends one
-        // shared NSImage per configuration — and returns that same instance outright when
-        // alpha is 1.0 — so writing an accessibility description into the image would
-        // stamp this status item's wording onto every other use of that glyph, including
-        // glyphs rendered inside menu item titles.
-        button.setAccessibilityLabel(icon.accessibilityDescription ?? configuration.appName)
-        button.toolTip = icon.toolTip ?? icon.accessibilityDescription
+        /// The description is set on the BUTTON, not on the image. `SymbolCache` vends one
+        /// shared NSImage per configuration — and returns that same instance outright when
+        /// alpha is 1.0 — so writing an accessibility description into the image would
+        /// stamp this status item's wording onto every other use of that glyph, including
+        /// glyphs rendered inside menu item titles.
+        let label = icon.accessibilityDescription ?? configuration.appName
+        if button.accessibilityLabel() != label { button.setAccessibilityLabel(label) }
+        let toolTip = icon.toolTip ?? icon.accessibilityDescription
+        if button.toolTip != toolTip { button.toolTip = toolTip }
     }
 
     // MARK: Observation
@@ -707,25 +669,26 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
     /// Watches the properties read by `configuration.observing` and refreshes the icon when
     /// any of them changes.
     ///
-    /// `withObservationTracking` fires its `onChange` exactly once, so it has to be
-    /// re-armed after every change. It is driven from a task here — rather than by
-    /// re-arming inside `onChange`, which is called while the property is mid-write — so
-    /// the refresh reads settled values.
+    /// `withObservationTracking` fires its `onChange` exactly once, so it is re-armed after
+    /// every change. `onChange` runs while the property is mid-write, so the refresh and the
+    /// re-arm are deferred to a main-actor task, which reads settled values. The task holds
+    /// the controller weakly and stops once teardown clears `isObserving`, so nothing waits
+    /// on a controller that is gone.
     private func startObserving() {
         guard configuration.observing != nil else { return }
-        observationTask?.cancel()
-        observationTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    withObservationTracking {
-                        self.configuration.observing?()
-                    } onChange: {
-                        continuation.resume()
-                    }
-                }
-                guard !Task.isCancelled else { return }
+        isObserving = true
+        observe()
+    }
+
+    private func observe() {
+        guard isObserving, let observing = configuration.observing else { return }
+        withObservationTracking {
+            observing()
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isObserving else { return }
                 self.refreshIcon()
+                self.observe()
             }
         }
     }
@@ -763,8 +726,8 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
                 spec.text, symbolName: spec.symbolName, placement: spec.glyphPlacement,
                 color: spec.color ?? .secondaryLabelColor,
                 indent: spec.indent, font: spec.font)
-            // A menu item carrying only an attributed title is still read out by its
-            // `title`, which the indent and glyph do not reach — so it stays the plain text.
+            /// A menu item carrying only an attributed title is still read out by its
+            /// `title`, which the indent and glyph do not reach — so it stays the plain text.
             return item
 
         case .action(let spec):
@@ -802,8 +765,8 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
             item.state = spec.isOn() ? .on : .off
             bind(item, id: spec.id) { [weak self, weak item] in
                 let newValue = !spec.isOn()
-                // `willChange` returning false vetoes the write — the permission-gate shape.
-                // The item's state is left untouched, so the row visibly does not move.
+                /// `willChange` returning false vetoes the write — the permission-gate shape.
+                /// The item's state is left untouched, so the row visibly does not move.
                 if let willChange = spec.willChange, !willChange(newValue) { return }
                 spec.setOn(newValue)
                 item?.state = newValue ? .on : .off
@@ -817,8 +780,8 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
             let submenu = NSMenu(title: spec.title)
             submenu.autoenablesItems = false
             submenu.delegate = self
-            // The id is stamped on the submenu itself, so `menuNeedsUpdate` — which is
-            // handed only the `NSMenu` — can find the matching builder.
+            /// The id is stamped on the submenu itself, so `menuNeedsUpdate` — which is
+            /// handed only the `NSMenu` — can find the matching builder.
             submenu.identifier = NSUserInterfaceItemIdentifier(spec.id)
             item.submenu = submenu
             submenuBuilders[spec.id] = spec.elements
@@ -827,8 +790,8 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
         case .custom(let spec):
             let item = NSMenuItem()
             item.isEnabled = spec.isEnabled
-            // Created once per id and reused, so a live view stays a single long-lived
-            // object updated in place rather than rebuilt on every open.
+            /// Created once per id and reused, so a live view stays a single long-lived
+            /// object updated in place rather than rebuilt on every open.
             let view = customViews[spec.id] ?? {
                 let made = spec.make()
                 customViews[spec.id] = made
@@ -880,8 +843,8 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
             let attachment = NSTextAttachment()
             attachment.image = glyph
             let size = glyph.size
-            // Centered on the cap height rather than the baseline, so the glyph sits level
-            // with the text instead of hanging below it.
+            /// Centered on the cap height rather than the baseline, so the glyph sits level
+            /// with the text instead of hanging below it.
             attachment.bounds = CGRect(x: 0, y: (font.capHeight - size.height) / 2,
                                        width: size.width, height: size.height)
             let run = NSMutableAttributedString(attachment: attachment)
@@ -901,8 +864,8 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
         var attributes: [NSAttributedString.Key: Any] = [.font: font]
         if let color { attributes[.foregroundColor] = color }
         if indent > 0 {
-            // A head indent rather than leading spaces: exact, and it applies to a wrapped
-            // or truncated second line too.
+            /// A head indent rather than leading spaces: exact, and it applies to a wrapped
+            /// or truncated second line too.
             let paragraph = NSMutableParagraphStyle()
             paragraph.firstLineHeadIndent = indent
             paragraph.headIndent = indent
@@ -927,9 +890,7 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
     /// The root menu is built HERE rather than in `menuWillOpen(_:)`. AppKit calls
     /// `menuNeedsUpdate(_:)` as the designated population point and computes the menu's
     /// geometry from what the delegate leaves behind; `menuWillOpen(_:)` runs afterwards,
-    /// which is fine for adjusting an already-populated menu — what Ethernet Status did —
-    /// but is late to fill an empty one. LAN Stream, the only one of the four that already
-    /// rebuilt wholesale, populated from `menuNeedsUpdate`, and that is the shape kept.
+    /// which is fine for adjusting an already-populated menu but is late to fill an empty one.
     ///
     /// `willOpen` therefore runs here too, immediately before the elements closure, so a
     /// side effect the app performs on open (re-enforcing a permission state, re-resolving
@@ -953,61 +914,12 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
         }
     }
 
-    // MARK: Activation Policy
-
-    /// Call when opening a window from the menu. With `managesActivationPolicy` on, the
-    /// first open raises the app to `.regular` so the window gets a Dock tile and menu bar.
-    ///
-    /// Returns false when the app is terminating, in which case the caller should not open
-    /// the window: changing activation policy during termination leaves the process in a
-    /// state AppKit does not expect to unwind from.
-    @discardableResult
-    public func beginWindowSession() -> Bool {
-        guard !isTerminating else {
-            log("Skipping window open: the application is terminating.")
-            return false
-        }
-        guard configuration.managesActivationPolicy else { return true }
-        openWindowCount += 1
-        if openWindowCount == 1 {
-            NSApp.setActivationPolicy(.regular)
-            // One turn of the run loop, so the policy change takes effect before the window
-            // is ordered front. Without it the window can appear behind the frontmost app.
-            RunLoop.current.run(mode: .default, before: Date())
-        }
-        return true
-    }
-
-    /// Call when a window opened via `beginWindowSession()` closes. Drops back to
-    /// `.accessory` once the last one is gone — but never during termination, where the
-    /// policy is set once by the teardown path instead.
-    public func endWindowSession() {
-        guard configuration.managesActivationPolicy else { return }
-        openWindowCount = max(0, openWindowCount - 1)
-        if openWindowCount == 0, !isTerminating {
-            NSApp.setActivationPolicy(.accessory)
-        }
-    }
-
     // MARK: Teardown
-
-    /// Marks the app as terminating. After this, `beginWindowSession()` refuses, so a menu
-    /// item clicked during the teardown window cannot open a window into a dying process.
-    public func markTerminating() {
-        isTerminating = true
-    }
 
     /// Synchronous teardown for `applicationWillTerminate`. Removes the status item so the
     /// menu bar does not hold a stale slot while the process unwinds.
     public func prepareForTerminationSynchronously() {
-        isTerminating = true
-
-        observationTask?.cancel()
-        observationTask = nil
-
-        if configuration.managesActivationPolicy {
-            NSApp.setActivationPolicy(.accessory)
-        }
+        isObserving = false
 
         menu?.removeAllItems()
         menu?.delegate = nil

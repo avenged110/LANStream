@@ -23,6 +23,7 @@ enum Preferences {
         static let friendlyName     = "friendlyName"
         static let announceInterval = "announceIntervalSeconds"
         static let containerFormats = "permittedContainerFormats"
+        static let runInProgress    = "runInProgress"
     }
 
     // MARK: - Change notification
@@ -80,6 +81,15 @@ enum Preferences {
     static var loggingEnabled: Bool {
         get { defaults.bool(forKey: Keys.loggingEnabled) }
         set { setIfChanged(newValue, forKey: Keys.loggingEnabled, current: loggingEnabled) }
+    }
+
+    // MARK: - Run record
+    // Set while the app is running and removed by a clean quit, so one found at
+    // launch means the previous run ended some other way. The value identifies the
+    // boot that run belonged to. Not a setting, so nothing is published.
+    static var runInProgress: String? {
+        get { defaults.string(forKey: Keys.runInProgress) }
+        set { defaults.set(newValue, forKey: Keys.runInProgress) }
     }
 
     // MARK: - Server identity
@@ -247,13 +257,15 @@ enum Preferences {
             // Sanitized on the way OUT as well as in. The value can predate this
             // rule, or arrive from a `defaults write`, and the one place that must
             // never see an unexpected character is the description document.
-            let stored = sanitizeFriendlyName(defaults.string(forKey: Keys.friendlyName) ?? "")
-                .trimmingCharacters(in: .whitespaces)
+            let stored = storedFriendlyName
             return stored.isEmpty ? defaultFriendlyName : stored
         }
         set {
             let cleaned = sanitizeFriendlyName(newValue).trimmingCharacters(in: .whitespaces)
-            setIfChanged(cleaned, forKey: Keys.friendlyName, current: friendlyName)
+            // Compared with the stored override, not the resolved name: typing out the
+            // default is still a choice, and has to be stored to survive the window
+            // being reopened.
+            setIfChanged(cleaned, forKey: Keys.friendlyName, current: storedFriendlyName)
         }
     }
 

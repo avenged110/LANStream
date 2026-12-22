@@ -7,7 +7,7 @@
 // STRING inside the SOAP <Result> element. Forgetting that second level of
 // escaping is the single most common DLNA server bug; it produces a response
 // that parses as valid SOAP but yields an empty browse list on the client with
-// no error anywhere. SOAPResponse.browse performs the outer escape — this type
+// no error anywhere. ContentDirectoryService performs the outer escape — this type
 // deliberately returns plain, unescaped XML so the two steps stay separable and
 // individually inspectable in the log.
 

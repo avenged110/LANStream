@@ -13,7 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
 
     // MARK: - Shared state
     let status = ServerStatus()
-    let folderStore = FolderStore()
+    let folderStore: FolderStore
 
     private var server: DLNAServer!
     private var statusMenuController: StatusMenuController?
@@ -25,6 +25,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
     // Workspace observers: volume mount/unmount/rename, plus sleep and wake. All
     // removed together at termination.
     private var volumeObservers: [any NSObjectProtocol] = []
+
+    // MARK: - Initialization
+    // Logging comes first, because FolderStore reads the shared folders as it is
+    // created. As a property initializer it ran before the logger was configured, so
+    // the number of folders loaded, and any failure to decode them, never reached
+    // the log. The defaults are registered here for the same reason: they have to be
+    // in place before the first preference is read.
+    //
+    // LAN Stream's log lives in the sandbox container's Application Support, is
+    // gated on Preferences.loggingEnabled, and keeps its millisecond timestamps (the
+    // shared default is seconds) so a burst of request lines inside one second still
+    // reads in order.
+    override init() {
+        Logger.bootstrap(.init(fileName: "LANStream.log",
+                               destination: .applicationSupport,
+                               isEnabled: { Preferences.loggingEnabled },
+                               timestampFormat: "yyyy-MM-dd'T'HH:mm:ss.SSS"))
+        Preferences.registerDefaults()
+        folderStore = FolderStore()
+        super.init()
+    }
 
     // MARK: - Single-instance enforcement
     // Returns the instance that owns the single-instance slot, or nil when that is
@@ -86,16 +107,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
 
     // MARK: - Launch
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Install the shared logging backend before the first log line. LAN Stream's
-        // log lives in the sandbox container's Application Support, is gated on
-        // Preferences.loggingEnabled, and keeps its millisecond timestamps (the
-        // shared default is seconds) so a burst of request lines inside one second
-        // still reads in order.
-        Logger.bootstrap(.init(fileName: "LANStream.log",
-                               destination: .applicationSupport,
-                               isEnabled: { Preferences.loggingEnabled },
-                               timestampFormat: "yyyy-MM-dd'T'HH:mm:ss.SSS"))
-
         // A second copy of LAN Stream would bind the same TCP port and join the same
         // multicast group as the first. Network.framework permits it — the listener
         // sets allowLocalEndpointReuse so that quitting and relaunching does not have
@@ -114,11 +125,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
             return
         }
 
-
-        Preferences.registerDefaults()
-        // After the preference defaults are registered, since it reads the
-        // logging-enabled predicate: forces the log directory and file into
-        // existence so the settings window's monitor has something to watch.
+        // Forces the log directory and file into existence so the settings window's
+        // monitor has something to watch.
         Logger.prepareLogDirectory()
 
         // Menu-bar-only: no Dock icon, no application menu. LSUIElement in the
@@ -134,6 +142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
         // sandbox and can mean a lapsed grant inside it, and no later line in the
         // file can establish which world it was written in.
         Self.log(SandboxEnvironment.startupSummary(logFileURL: Logger.safeLogFileURL))
+        RunRecord.begin()
 
         server = DLNAServer(status: status, folderStore: folderStore)
         statusMenuController = StatusMenuController(status: status,
@@ -167,19 +176,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
                 }
             }
 
-        // Volume mount and unmount are the one class of change the filesystem
-        // watcher structurally cannot report.
-        //
-        // FSEvents is installed over the paths that were reachable at the time. When
-        // a drive is ejected those paths stop existing, the watcher is reinstalled
-        // over an empty set, and nothing is left listening — so when the drive comes
-        // back there is no event, no rescan, and the folder stays permanently marked
-        // unavailable. Before these observers existed, "Rescan Now" was the only way
-        // out of that state, which is precisely why it could not simply be deleted
-        // from the menu. NSWorkspace's volume notifications close the gap: a rescan
-        // on mount re-resolves the bookmarks and reinstalls the watcher, and one on
-        // unmount drops the vanished content promptly instead of advertising files
-        // that can no longer be read.
         // Granting Local Network access sends the user out to System Settings and
         // then straight back here. That return is the single best moment to re-test
         // it — better than any timer, because it means they have finished doing
@@ -200,6 +196,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
                     }
                 })
 
+        // Volume mount and unmount are the one class of change the filesystem
+        // watcher structurally cannot report.
+        //
+        // FSEvents is installed over the paths that were reachable at the time. When
+        // a drive is ejected those paths stop existing, the watcher is reinstalled
+        // over an empty set, and nothing is left listening — so when the drive comes
+        // back there is no event, no rescan, and the folder stays permanently marked
+        // unavailable. Before these observers existed, "Rescan Now" was the only way
+        // out of that state, which is precisely why it could not simply be deleted
+        // from the menu. NSWorkspace's volume notifications close the gap: a rescan
+        // on mount re-resolves the bookmarks and reinstalls the watcher, and one on
+        // unmount drops the vanished content promptly instead of advertising files
+        // that can no longer be read.
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didMountNotification,
                      NSWorkspace.didUnmountNotification,
@@ -340,6 +349,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
                 await Logger.shutdownLoggingAwaiting()
             }
 
+            // Not when this is a duplicate that is bowing out: the record belongs to
+            // the copy that is still running.
+            if server != nil { RunRecord.end() }
             hasCompletedTeardown = true
             isQuitPromptShowing = false
             NSApp.reply(toApplicationShouldTerminate: true)
@@ -442,6 +454,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
         // ever happening. It is fire-and-forget by design: anything that blocks the
         // main thread here reintroduces the inversion this change removed.
         if !hasCompletedTeardown {
+            if server != nil { RunRecord.end() }
             Logger.log("Terminating without a completed shutdown — flushing the log.",
                        cName: AppDelegate.logTag)
             Logger.shutdownLogging()
@@ -452,5 +465,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
     // window must not quit it.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+}
+
+// MARK: - RunRecord
+// Notices that the previous run did not end with a quit.
+//
+// A log that stops and later starts again looks the same whether the app crashed,
+// was force-quit, or lost power along with the Mac, and those have nothing in
+// common. Comparing the boot the last run belonged to with this one separates the
+// app dying on its own from the whole machine going down.
+private enum RunRecord: Loggable {
+    static let logTag = "[RunRecord]"
+
+    static func begin() {
+        let currentBoot = bootIdentifier() ?? "unknown"
+        if let previousBoot = Preferences.runInProgress {
+            let cause = previousBoot == "unknown" || currentBoot == "unknown"
+                ? "Whether the Mac restarted in between could not be determined."
+                : previousBoot == currentBoot
+                    ? "The Mac has not restarted since, so the app itself crashed or was "
+                        + "force-quit. Look for a LAN Stream report in Console › Crash Reports."
+                    : "The Mac has restarted since, so a power loss, a forced restart, or a "
+                        + "system crash is the likely cause rather than this app."
+            log("UNCLEAN EXIT: the previous run ended without a normal quit; the last line "
+                + "before this launch is roughly when. \(cause)")
+        }
+        Preferences.runInProgress = currentBoot
+    }
+
+    static func end() { Preferences.runInProgress = nil }
+
+    // Unique to each boot of the Mac.
+    private static func bootIdentifier() -> String? {
+        var buffer = [UInt8](repeating: 0, count: 64)
+        var length = buffer.count
+        guard unsafe sysctlbyname("kern.bootsessionuuid", &buffer, &length, nil, 0) == 0
+        else { return nil }
+        return String(decoding: buffer.prefix(length).prefix { $0 != 0 }, as: UTF8.self)
     }
 }

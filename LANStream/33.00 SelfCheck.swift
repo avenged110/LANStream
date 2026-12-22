@@ -28,8 +28,9 @@ import Network
 enum SelfCheck: Loggable {
     static let logTag = "[SelfCheck]"
 
-    // Identifies a search this app sent to itself. Carried on the probe and
-    // recognized by SSDPResponder so self-tests stay out of the player statistics.
+    // Identifies a request this app sent to itself. Carried on the search, so
+    // SSDPResponder keeps self-tests out of the player statistics, and on the
+    // description fetch, so HTTPConnection keeps them out of the log.
     static let probeHeaderName = "X-LANStream-SelfCheck"
 
     // Hard ceilings. These bound the whole check; nothing here retries forever.
@@ -153,7 +154,9 @@ enum SelfCheck: Loggable {
         defer { session.invalidateAndCancel() }
 
         do {
-            let (data, response) = try await session.data(from: url)
+            var request = URLRequest(url: url)
+            request.setValue("1", forHTTPHeaderField: probeHeaderName)
+            let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse else {
                 return .failed("Fetching \(location) returned a non-HTTP response.")
             }

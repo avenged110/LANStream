@@ -113,7 +113,7 @@ enum MediaDuration {
         // walk below is bounded by element count and by hitting the first Cluster
         // rather than by the segment's declared length.
         let segmentEnd = segment.hasKnownSize
-            ? reader.offset &+ segment.size
+            ? reader.position(after: segment.size)
             : UInt64.max
 
         var walked = 0
@@ -135,7 +135,7 @@ enum MediaDuration {
     }
 
     private static func parseMatroskaInfo(_ reader: ByteReader, size: UInt64) -> Double? {
-        let end = reader.offset &+ size
+        let end = reader.position(after: size)
         // Nanoseconds per timecode unit. The Matroska default when absent.
         var timecodeScale: Double = 1_000_000
         var rawDuration: Double?
@@ -168,10 +168,9 @@ enum MediaDuration {
     // rather than assumed to be in a helpful order.
     private static func isoBMFFDuration(_ reader: ByteReader) -> Double? {
         guard let moov = findBox(reader, type: "moov", within: UInt64.max) else { return nil }
-        guard let mvhd = findBox(reader, type: "mvhd", within: reader.offset &+ moov) else {
+        guard findBox(reader, type: "mvhd", within: reader.position(after: moov)) != nil else {
             return nil
         }
-        _ = mvhd
 
         guard let versionAndFlags = reader.readUnsignedInteger(length: 4) else { return nil }
         let version = versionAndFlags >> 24
@@ -235,11 +234,12 @@ enum MediaDuration {
 private final class ByteReader {
     private let handle: FileHandle
     private(set) var offset: UInt64 = 0
+    private var isExhausted = false
 
     init(handle: FileHandle) { self.handle = handle }
 
     func readBytes(_ count: Int) -> [UInt8]? {
-        guard count > 0, count <= 8192 else { return nil }
+        guard !isExhausted, count > 0, count <= 8192 else { return nil }
         guard let data = try? handle.read(upToCount: count), data.count == count else {
             return nil
         }
@@ -247,13 +247,23 @@ private final class ByteReader {
         return Array(data)
     }
 
+    // The offset 'count' bytes ahead, held at the maximum instead of wrapping. A box
+    // that runs to the end of its file is reported as UInt64.max bytes long, and a
+    // corrupt header can claim nearly as much; wrapping put the end of the box
+    // BEFORE its start, so nothing inside it was ever looked at.
+    func position(after count: UInt64) -> UInt64 {
+        let (sum, overflowed) = offset.addingReportingOverflow(count)
+        return overflowed ? .max : sum
+    }
+
     func skip(_ count: UInt64) {
         guard count > 0 else { return }
-        let target = offset &+ count
+        offset = position(after: count)
         // Seeking past the end is not an error on its own; the next read simply
-        // returns nothing and the walk stops.
-        try? handle.seek(toOffset: target)
-        offset = target
+        // returns nothing and the walk stops. A target too large to seek to at all
+        // is, and it leaves the file where it was, so reading on would take whatever
+        // is there for the next header.
+        do { try handle.seek(toOffset: offset) } catch { isExhausted = true }
     }
 
     func readUnsignedInteger(length: UInt64) -> UInt64? {

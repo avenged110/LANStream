@@ -106,6 +106,15 @@ actor ContentIndex: Loggable {
     // tree; clients use it to decide whether their cached view is still valid.
     private var updateID: UInt32 = 1
 
+    // Every running time read so far, by object ID. Reusing by object ID is reusing
+    // by path, since the ID is a hash of it.
+    //
+    // Kept for the life of the process rather than rebuilt from the published tree,
+    // so a drive that is unplugged and returns does not have several hundred headers
+    // read again while it is still spinning up. An entry for a deleted file stays
+    // behind; at a few dozen bytes each that costs nothing worth tracking.
+    private var durations: DurationCache = [:]
+
     // MARK: - Read
     func currentSnapshot() -> ContentSnapshot { snapshot }
 
@@ -124,27 +133,23 @@ actor ContentIndex: Loggable {
         let rootTitle = Preferences.friendlyName
         let extensions = Self.allowedExtensions
 
+        // Running times already known, so a rescan reads only the files that are new or
+        // changed. Reading a container header costs an open, a seek and a few
+        // kilobytes, which is nothing for one file and adds up across a library of a
+        // few hundred on an external drive that may have to spin up — and rescans are
+        // triggered by every folder change and every volume mount, not just at startup.
+        let knownDurations = durations
+
         // The filesystem walk runs detached. Only Sendable values cross in and out,
         // and this actor stays free to answer Browse and media requests for the
         // entire duration of the scan.
-        // Durations already known from the published tree, so a rescan re-reads only
-        // the files that are actually new or changed.
-        //
-        // This is what keeps the feature affordable. Reading a container header costs
-        // an open, a seek and a few kilobytes, which is nothing for one file and adds
-        // up across a library of a few hundred on an external drive that may have to
-        // spin up — and rescans are triggered by every folder change and every volume
-        // mount, not just by startup. Reusing by object ID is reusing by path, since
-        // the ID is a hash of it; the byte size is carried alongside as the validator,
-        // because a video file that is edited or replaced essentially never lands on
-        // its previous length to the byte.
-        let knownDurations = Self.durationCache(from: snapshot.nodes)
-
         let built = await Task.detached(priority: .utility) {
             Self.buildTree(from: folders, rootTitle: rootTitle,
                            allowedExtensions: extensions,
                            knownDurations: knownDurations)
         }.value
+
+        durations.merge(built.durationsFound) { _, new in new }
 
         let nodes = built.nodes
         let fileCount = built.fileCount
@@ -193,6 +198,8 @@ actor ContentIndex: Loggable {
         var durationsRead = 0
         var durationsReused = 0
         var durationsUnknown = 0
+        // What was read, for the cache.
+        var durationsFound: DurationCache = [:]
 
         mutating func add(_ other: ScanResult) {
             fileCount += other.fileCount
@@ -200,6 +207,7 @@ actor ContentIndex: Loggable {
             durationsRead += other.durationsRead
             durationsReused += other.durationsReused
             durationsUnknown += other.durationsUnknown
+            durationsFound.merge(other.durationsFound) { _, new in new }
         }
     }
 
@@ -211,43 +219,42 @@ actor ContentIndex: Loggable {
         let durationsRead: Int
         let durationsReused: Int
         let durationsUnknown: Int
+        let durationsFound: DurationCache
 
         // Only worth a clause on the rebuild line when there is something to say.
         var durationSummary: String {
             guard durationsRead + durationsReused + durationsUnknown > 0 else { return "" }
             var text = " Running times: \(durationsRead) read from file headers, "
-                + "\(durationsReused) reused from the previous scan"
+                + "\(durationsReused) reused from earlier scans"
             if durationsUnknown > 0 { text += ", \(durationsUnknown) unavailable" }
             return text + "."
         }
     }
 
+    // A running time as read from a file's header, with the size and modification
+    // date the file had at that moment. Both have to match for it to be reused. Size
+    // alone is not enough: a copy that reserves its full length up front already has
+    // its final size while the header is still blank, and the failure to read it
+    // would have stuck until the app was relaunched.
+    struct CachedDuration: Sendable {
+        let byteSize: Int64
+        let modifiedAt: Date?
+        // nil when the header could not be read, so an unreadable file is attempted
+        // once per change rather than on every rescan.
+        let seconds: Double?
+    }
+
+    typealias DurationCache = [String: CachedDuration]
+
     // Walks every shared folder and assembles the complete node table, including
     // the root container. Nonisolated and static: it touches no actor state, which
     // is what allows it to run in a detached task.
-    // Object ID to the byte size it had and the duration read from it.
-    typealias DurationCache = [String: (byteSize: Int64, durationSeconds: Double?)]
-
-    private nonisolated static func durationCache(from nodes: [String: MediaNode]) -> DurationCache {
-        var cache: DurationCache = [:]
-        for (id, node) in nodes {
-            guard case .item(_, let byteSize, let duration) = node.kind else { continue }
-            // Files whose duration could not be read are cached as a nil duration
-            // rather than left out, so an unreadable header is attempted once per
-            // change rather than on every rescan for the life of the process.
-            cache[id] = (byteSize, duration)
-        }
-        return cache
-    }
-
     private nonisolated static func buildTree(from folders: [FolderStore.ResolvedFolder],
                                               rootTitle: String,
                                               allowedExtensions: Set<String>,
                                               knownDurations: DurationCache) -> BuiltTree {
         var nodes: [String: MediaNode] = [:]
         var rootChildIDs: [String] = []
-        var fileCount = 0
-        var containerCount = 0
         var fileCountsByFolderID: [UUID: Int] = [:]
         var totals = ScanResult()
 
@@ -269,8 +276,6 @@ actor ContentIndex: Loggable {
             // a server malfunction from the player's side, which is precisely the
             // ambiguity this app exists to eliminate.
             rootChildIDs.append(folderID)
-            fileCount += result.fileCount
-            containerCount += result.containerCount
         }
 
         // Top-level containers are sorted by display name so the player's list
@@ -286,12 +291,13 @@ actor ContentIndex: Loggable {
                                         title: rootTitle,
                                         kind: .container(childIDs: rootChildIDs))
 
-        return BuiltTree(nodes: nodes, fileCount: fileCount,
-                         containerCount: containerCount,
+        return BuiltTree(nodes: nodes, fileCount: totals.fileCount,
+                         containerCount: totals.containerCount,
                          fileCountsByFolderID: fileCountsByFolderID,
                          durationsRead: totals.durationsRead,
                          durationsReused: totals.durationsReused,
-                         durationsUnknown: totals.durationsUnknown)
+                         durationsUnknown: totals.durationsUnknown,
+                         durationsFound: totals.durationsFound)
     }
 
     // The folders that can be published without colliding.
@@ -373,7 +379,8 @@ actor ContentIndex: Loggable {
         var childItems: [(id: String, title: String)] = []
 
         let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey,
-                                      .fileSizeKey, .isRegularFileKey]
+                                      .fileSizeKey, .isRegularFileKey,
+                                      .contentModificationDateKey]
         let contents: [URL]
         do {
             contents = try FileManager.default.contentsOfDirectory(
@@ -436,13 +443,18 @@ actor ContentIndex: Loggable {
             }
 
             let byteSize = Int64(size)
+            let modifiedAt = values?.contentModificationDate
             let duration: Double?
-            if let cached = knownDurations[childID], cached.byteSize == byteSize {
-                duration = cached.durationSeconds
+            if let cached = knownDurations[childID], cached.byteSize == byteSize,
+               cached.modifiedAt == modifiedAt {
+                duration = cached.seconds
                 result.durationsReused += 1
             } else {
                 duration = MediaDuration.seconds(forFileAt: child)
                 result.durationsRead += 1
+                result.durationsFound[childID] = CachedDuration(byteSize: byteSize,
+                                                                modifiedAt: modifiedAt,
+                                                                seconds: duration)
             }
             if duration == nil { result.durationsUnknown += 1 }
 

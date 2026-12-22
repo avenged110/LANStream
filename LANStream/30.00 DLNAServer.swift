@@ -773,13 +773,6 @@ actor DLNAServer: Loggable {
         blockedRecoveryDelay = min(doubled, Self.blockedRecoveryMaximumDelay)
     }
 
-    // Called when the app is activated or its menu is opened while blocked.
-    //
-    // This is the path that matters in practice. Someone who has just granted the
-    // permission comes straight back to this app, and that return is a far better
-    // signal than any timer: it means the user has finished doing whatever they went
-    // away to do. Checking then makes the recovery feel immediate rather than making
-    // them wait out a backoff they cannot see.
     // Called from the menu the moment it is opened, when the menu has decided from
     // the mirrored witnesses that the only thing still holding the warning up is a
     // self-check verdict the traffic witness now contradicts. See the discussion at
@@ -814,6 +807,13 @@ actor DLNAServer: Loggable {
         }
     }
 
+    // Called when the app is activated or its menu is opened while blocked.
+    //
+    // This is the path that matters in practice. Someone who has just granted the
+    // permission comes straight back to this app, and that return is a far better
+    // signal than any timer: it means the user has finished doing whatever they went
+    // away to do. Checking then makes the recovery feel immediate rather than making
+    // them wait out a backoff they cannot see.
     func checkForRestoredLANAccess() async {
         guard discoveryBlockedByTraffic || discoveryBlockedBySelfCheck else { return }
         await probeForRestoredLANAccess(trigger: "returning to the app")
@@ -916,14 +916,9 @@ actor DLNAServer: Loggable {
 
     // 'updatingStatus' must be false when called from the app-termination path.
     //
-    // applicationWillTerminate blocks the main thread while it waits for this to
-    // finish — it has to, or the process exits before the byebye datagrams are
-    // sent. A MainActor hop in here would therefore deadlock against that wait:
-    // the main thread is parked on a semaphore that can only be signaled by work
-    // which is itself queued behind the main thread. The observable symptom is the
-    // one that led to this parameter existing — the entire shutdown sequence
-    // silently doing nothing, including the byebye the whole path exists to send.
-    // There is no UI left to update at termination anyway.
+    // Nothing is left to update by then, and AppDelegate bounds the whole shutdown at
+    // three seconds, so the teardown must not also wait on a hop to a main actor that
+    // may be busy with other termination work.
     func stop(updatingStatus: Bool = true) async {
         guard isRunning else { return }
         Self.log("Stopping server…")
@@ -1142,9 +1137,8 @@ actor DLNAServer: Loggable {
     }
 
     private func runScheduledRetry(reason: String) async {
-        // Cleared first: the recovery below may itself call stop(), which cancels
-        // this handle, and a task that cancels itself mid-flight is a needless way
-        // to lose the rest of the attempt.
+        // Cleared first: a recovery that succeeds calls clearRetrySchedule, which
+        // cancels whatever this holds, and that must not be the task running it.
         retryTask = nil
         Self.log("RETRY (attempt \(retryAttempt)) now running for: \(reason).")
         await recover(reason: "scheduled retry \(retryAttempt) after: \(reason)",

@@ -16,8 +16,9 @@
 //
 // So the rule this file exists to enforce is simple and absolute: exactly one
 // grant is acquired per reachable shared folder, it is held for as long as that
-// folder is being served, and every acquisition and release says so in the log
-// with the folder named. A count that drifts from the number of reachable folders
+// folder is being served, and gaining or losing one says so in the log with the
+// folder named. Renewals, which happen for every folder on every rescan, are only
+// counted: naming each one buried the changes that matter. A count that drifts from the number of reachable folders
 // is a bug, and the health watchdog is told how to notice it.
 
 import Foundation
@@ -71,10 +72,9 @@ final class SecurityScopedAccess: Sendable, Loggable {
         let granted = url.startAccessingSecurityScopedResource()
         let path = url.path(percentEncoded: false)
 
-        if granted {
-            log("Security scope ACQUIRED for '\(displayName)' (\(shortID(folderID))) at "
-                + "\(path).")
-        } else if SandboxEnvironment.isSandboxed {
+        // A granted scope is logged by FolderStore, which can tell a new one from a
+        // renewal.
+        if !granted, SandboxEnvironment.isSandboxed {
             // Inside the sandbox this is the serious one: the bookmark resolved but
             // the system declined to lift the restriction, so nothing beneath this
             // folder can be read. Spelled out because the symptom downstream is a
@@ -86,7 +86,7 @@ final class SecurityScopedAccess: Sendable, Loggable {
                 + "bookmark that was created WITHOUT the security scope option — for "
                 + "example one stored by a pre-sandbox build. Removing and re-adding "
                 + "the folder rebuilds it correctly.")
-        } else {
+        } else if !granted {
             log("Security scope not granted for '\(displayName)' (\(shortID(folderID))) "
                 + "at \(path), but this build is NOT sandboxed, so no grant is needed "
                 + "and access is expected to work regardless.")
@@ -110,29 +110,33 @@ final class SecurityScopedAccess: Sendable, Loggable {
     // owned by exactly one FolderStore entry, and that entry releases it exactly
     // once — which is what makes the watchdog's count meaningful.
     func relinquish(reason: String) {
-        // Swapping in true and testing the old value is one atomic step, so two
-        // concurrent callers cannot both get past this point.
+        guard end() else { return }
+        Self.log("Security scope RELEASED for '\(displayName)' (\(Self.shortID(folderID))) at "
+            + "\(url.path(percentEncoded: false)) — \(reason).")
+    }
+
+    // The same release when a renewal has already replaced this grant. Not logged,
+    // because the folder's access has not changed.
+    func relinquishSuperseded() { _ = end() }
+
+    // Returns false when the grant had already been ended. Swapping in true and
+    // testing the old value is one atomic step, so two concurrent callers cannot
+    // both get past it.
+    private func end() -> Bool {
         let wasRelinquished = isRelinquished.withLock { value in
             defer { value = true }
             return value
         }
-        if wasRelinquished { return }
-
+        guard !wasRelinquished else { return false }
         url.stopAccessingSecurityScopedResource()
-        Self.log("Security scope RELEASED for '\(displayName)' (\(Self.shortID(folderID))) at "
-            + "\(url.path(percentEncoded: false)) — \(reason).")
+        return true
     }
 
     deinit {
         // Reached only if something dropped the last reference without relinquishing,
         // which would be a bug in the store's bookkeeping. It is repaired here rather
         // than leaked, and said out loud so the bug is findable.
-        let leaked = isRelinquished.withLock { value in
-            defer { value = true }
-            return !value
-        }
-        if leaked {
-            url.stopAccessingSecurityScopedResource()
+        if end() {
             Self.log("WARNING: Security scope for '\(displayName)' "
                 + "(\(Self.shortID(folderID))) was released by deallocation rather than "
                 + "explicitly. Access has been ended correctly, but something dropped "

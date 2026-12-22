@@ -42,6 +42,25 @@ actor HTTPConnection: Loggable {
     // and costs a real transfer four extra send calls.
     private static let streamInitialChunkSize = 16 * 1024
 
+    // How long an un-ranged GET waits after its first chunk before sending more.
+    //
+    // The small first chunk alone does not make a header probe cheap. Its send
+    // completes as soon as the bytes reach the kernel's buffer, so the ramp ran
+    // straight on: a month of traffic showed the Oppo resetting each probe with 48
+    // to 112 KB already sent and another 64 to 128 KB queued, arriving at a device
+    // that wanted a kilobyte. Its resets land 1 to 30 ms after the response starts,
+    // so a short pause lets them arrive first and the probe costs one chunk.
+    //
+    // Only a GET with no Range pauses, and only once. Oppo playback and seeking
+    // always send a Range, and a client that does play from an un-ranged GET starts
+    // a tenth of a second later.
+    private static let headerProbeHold: Duration = .milliseconds(100)
+
+    // Anything but a media transfer that takes longer than this gets a line. Such a
+    // request normally finishes in a few milliseconds, and to the person holding
+    // the remote a slow one is indistinguishable from a player that has hung.
+    private static let slowRequestThreshold: Duration = .seconds(1)
+
     // How long a connection may sit with no traffic at all before it is closed.
     //
     // Only ever applied to connections that are NOT streaming. A player that pauses
@@ -104,6 +123,8 @@ actor HTTPConnection: Loggable {
     // than only that it was closed.
     private var requestCount = 0
     private let acceptedAt = Date()
+    // Requests made by this app's own health check, which are left out of the log.
+    private var selfCheckRequestCount = 0
     private var idleWatchdog: Task<Void, Never>?
 
     init(id: UUID,
@@ -135,7 +156,7 @@ actor HTTPConnection: Loggable {
             case .failed(let error):
                 Task { await self?.handleTransportFailure(error) }
             case .cancelled:
-                Task { await self?.finish() }
+                Task { await self?.finish("canceled") }
             default:
                 break
             }
@@ -185,7 +206,7 @@ actor HTTPConnection: Loggable {
                     + "\(Int(Self.firstRequestTimeoutSeconds))s). A client that has "
                     + "connected but never finished sending one is either broken or "
                     + "holding the slot deliberately.")
-                close()
+                close("no request was ever completed")
                 return true
             }
         }
@@ -199,14 +220,17 @@ actor HTTPConnection: Loggable {
             + "served over "
             + Date().timeIntervalSince(acceptedAt).fixed(0)
             + "s, not streaming. This is a housekeeping close, not a fault.")
-        close()
+        close("idle timeout")
         return true
     }
 
     // Tears the socket down and reports the connection as finished. Both halves run
     // on every path: clearing the state handler means no .cancelled callback will
     // arrive to report the finish later, so it has to be reported here.
-    func close() {
+    //
+    // 'reason' goes into the closing line. Which side ended a connection, and after
+    // how much, is the first thing to ask about a player that stopped responding.
+    func close(_ reason: String) {
         idleWatchdog?.cancel()
         idleWatchdog = nil
         if !isClosed {
@@ -214,12 +238,17 @@ actor HTTPConnection: Loggable {
             connection.stateUpdateHandler = nil
             connection.cancel()
         }
-        finish()
+        finish(reason)
     }
 
-    private func finish() {
+    private func finish(_ reason: String) {
         guard !hasFinished else { return }
         hasFinished = true
+        if requestCount == 0 || requestCount > selfCheckRequestCount {
+            Self.log("Connection from \(peerDescription) closed — \(reason) — after "
+                + "\(requestCount) request(s) in "
+                + Date().timeIntervalSince(acceptedAt).fixed(2) + "s.")
+        }
         // Clear any transfer this connection was mid-way through before reporting
         // it gone, so the registry can never outlive the connection that fed it.
         reportStream(nil)
@@ -235,14 +264,20 @@ actor HTTPConnection: Loggable {
         // A player that stops playback mid-file closes the socket abruptly. That is
         // routine, not an error condition, so it is logged at the same level as any
         // other disconnect rather than being surfaced to the UI.
-        Self.log("Connection from \(peerDescription) failed: \(error.localizedDescription)")
-        close()
+        close(NetworkDescription.describe(error))
     }
 
     // MARK: - Receive loop
     private func beginReceiveLoop() async {
-        while !isClosed {
-            guard let data = await receiveChunk() else { break }
+        var endReason = "closed by this server"
+        receiving: while !isClosed {
+            let data: Data
+            switch await receiveChunk() {
+            case .data(let received): data = received
+            case .ended(let reason):
+                endReason = reason
+                break receiving
+            }
 
             if data.isEmpty {
                 // minimumIncompleteLength is 1, so a zero-byte, not-yet-complete
@@ -250,8 +285,8 @@ actor HTTPConnection: Loggable {
                 // that ever violated that could not spin this loop at full CPU.
                 emptyReadCount += 1
                 if emptyReadCount > 64 {
-                    Self.log("Aborting \(peerDescription): 64 consecutive empty reads.")
-                    break
+                    endReason = "64 consecutive empty reads"
+                    break receiving
                 }
                 continue
             }
@@ -269,35 +304,47 @@ actor HTTPConnection: Loggable {
                 } catch {
                     Self.log("Malformed request from \(peerDescription): \(error). Closing.")
                     await send(.text(.badRequest, body: "Bad Request"), keepAlive: false)
-                    close()
+                    close("malformed request")
                     return
                 }
                 guard let request else { break }
+                let isMedia = request.path.hasPrefix(UPnP.Path.mediaPrefix)
+                let handlingStarted = ContinuousClock.now
                 await handle(request)
+                let handlingTime = ContinuousClock.now - handlingStarted
+                if !isMedia, handlingTime >= Self.slowRequestThreshold {
+                    Self.log("SLOW REQUEST: \(request.method) \(request.target) from "
+                        + "\(peerDescription) took \(handlingTime) to answer.")
+                }
             }
         }
         // close() rather than finish(): the loop also ends when the peer hangs up,
         // and reporting the connection finished without canceling it would leave
         // the NWConnection alive inside Network.framework with nothing driving it.
-        close()
+        close(endReason)
     }
 
-    // Bridges NWConnection's callback receive into async/await. Returns nil when
-    // the peer has closed the connection or an error ended it.
-    private func receiveChunk() async -> Data? {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Data?, Never>) in
+    private enum ReceiveResult {
+        case data(Data)
+        // The peer hung up or an error ended the connection, described for the log.
+        case ended(String)
+    }
+
+    // Bridges NWConnection's callback receive into async/await.
+    private func receiveChunk() async -> ReceiveResult {
+        await withCheckedContinuation { (continuation: CheckedContinuation<ReceiveResult, Never>) in
             connection.receive(minimumIncompleteLength: 1,
                                maximumLength: 64 * 1024) { data, _, isComplete, error in
-                // An error is logged by the state handler; just end the loop here.
-                if error != nil {
-                    continuation.resume(returning: nil)
+                if let error {
+                    continuation.resume(returning: .ended(NetworkDescription.describe(error)))
                     return
                 }
                 if let data, !data.isEmpty {
-                    continuation.resume(returning: data)
+                    continuation.resume(returning: .data(data))
                     return
                 }
-                continuation.resume(returning: isComplete ? nil : Data())
+                continuation.resume(returning: isComplete ? .ended("closed by the client")
+                                                          : .data(Data()))
             }
         }
     }
@@ -307,8 +354,21 @@ actor HTTPConnection: Loggable {
         let path = request.path
         requestCount += 1
         lastActivityAt = Date()
-        Self.log("\(request.method) \(request.target) from \(peerDescription)"
-                 + (request.header("range").map { " Range: \($0)" } ?? ""))
+        // The app's own health check fetches the description every few minutes, and
+        // its verdict is already on the discovery line; a request line for each one
+        // outnumbered every real client's requests in the log. Honored only for the
+        // description, so the header cannot hide anything else.
+        let isDescription = path == UPnP.Path.deviceDescription
+        if isDescription, request.header(SelfCheck.probeHeaderName) != nil {
+            selfCheckRequestCount += 1
+        } else {
+            // The description is the first thing a player fetches, so that is where
+            // it is identified.
+            Self.log("\(request.method) \(request.target) from \(peerDescription)"
+                     + (request.header("range").map { " Range: \($0)" } ?? "")
+                     + (isDescription
+                        ? " User-Agent: \(request.header("user-agent") ?? "none")" : ""))
+        }
 
         // The base URL is derived from the local address this connection was
         // accepted on, so every URL handed back is guaranteed reachable by the peer
@@ -689,7 +749,7 @@ actor HTTPConnection: Loggable {
         if request.method == "HEAD" {
             guard await sendRaw(head) else { return }
             Self.log("HEAD '\(node.title)' → \(response.status.rawValue), length \(contentLength).")
-            if response.closeConnection { close() }
+            if response.closeConnection { close(Self.connectionCloseReason) }
             return
         }
 
@@ -718,12 +778,13 @@ actor HTTPConnection: Loggable {
                                              title: node.title,
                                              startedAt: Date()))
         await streamFile(handle: handle, byteCount: contentLength,
-                         head: head, title: node.title)
+                         head: head, title: node.title,
+                         mayBeHeaderProbe: request.header("range") == nil)
         isStreaming = false
         lastActivityAt = Date()
         reportStream(nil)
 
-        if response.closeConnection { close() }
+        if response.closeConnection { close(Self.connectionCloseReason) }
     }
 
     // Pumps the requested byte span from disk to the socket, one chunk at a time,
@@ -738,7 +799,8 @@ actor HTTPConnection: Loggable {
     private func streamFile(handle: FileHandle,
                             byteCount: Int64,
                             head: Data,
-                            title: String) async {
+                            title: String,
+                            mayBeHeaderProbe: Bool) async {
         // Emptied once the head has been folded into a chunk and handed to sendRaw.
         var pendingHead = head
         var remaining = byteCount
@@ -788,7 +850,7 @@ actor HTTPConnection: Loggable {
                     + "\(peerDescription) with \(remaining) byte(s) still to send: "
                     + "\(FileAccessDiagnosis.describe(error)). Closing connection.")
                 report("Transfer FAILED on a read error —")
-                close()
+                close("a file read failed")
                 return
             }
 
@@ -800,7 +862,7 @@ actor HTTPConnection: Loggable {
                     + "so the Content-Length already promised to \(peerDescription) can "
                     + "no longer be honored. Closing connection.")
                 report("Transfer TRUNCATED by the file shrinking —")
-                close()
+                close("the file shrank mid-transfer")
                 return
             }
 
@@ -820,6 +882,7 @@ actor HTTPConnection: Loggable {
                 pendingHead = Data()
             }
 
+            let isFirstChunk = remaining == byteCount
             guard await sendRaw(payload) else {
                 // sendRaw has already logged the transport error and closed the
                 // connection; this adds the one thing it cannot know, which is how
@@ -832,6 +895,16 @@ actor HTTPConnection: Loggable {
             // resets immediately never causes a larger write than the one it already
             // refused.
             chunkCeiling = min(chunkCeiling * 2, Self.streamChunkSize)
+
+            // See headerProbeHold. The state handler reports the reset, which closes
+            // the connection while this is suspended.
+            if isFirstChunk, mayBeHeaderProbe, remaining > 0 {
+                try? await Task.sleep(for: Self.headerProbeHold)
+                if isClosed {
+                    report("Header probe ended by the client —")
+                    return
+                }
+            }
         }
 
         report("Finished streaming")
@@ -848,8 +921,10 @@ actor HTTPConnection: Loggable {
         if !omitBody { data.append(response.body) }
 
         guard await sendRaw(data) else { return }
-        if response.closeConnection { close() }
+        if response.closeConnection { close(Self.connectionCloseReason) }
     }
+
+    private static let connectionCloseReason = "keep-alive not in use for this request"
 
     // Writes bytes and waits for the transport to accept them. Returns false when
     // the send failed, in which case the connection has been torn down.
@@ -866,8 +941,8 @@ actor HTTPConnection: Loggable {
             Self.log("Send to \(peerDescription) failed after "
                 + "\(requestCount) request(s), \(data.count) byte(s) pending"
                 + (isStreaming ? " during a media transfer" : "")
-                + ": \(error.localizedDescription).")
-            close()
+                + ": \(NetworkDescription.describe(error)).")
+            close("a send failed")
             return false
         }
         lastActivityAt = Date()
