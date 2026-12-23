@@ -951,6 +951,9 @@ actor HTTPConnection: Loggable {
         }
 
         if let error {
+            // Closing cancels a send in progress. The reason for the close is already in
+            // the log, so only a failure that comes first is worth a line of its own.
+            if isClosed { return false }
             Self.log("Send to \(peerDescription) failed after "
                 + "\(requestCount) request(s), \(data.count) byte(s) pending"
                 + (isStreaming ? " during a media transfer" : "")
