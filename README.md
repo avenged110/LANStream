@@ -1,5 +1,7 @@
 # LAN Stream
 
+![LAN Stream settings window and menu](README_hero_image.png)
+
 A macOS 15 MenuBar applet that shares folders of video files with other devices on your local network as a DLNA/UPnP media server. Compatible smart TVs, media players, and similar clients can discover, browse, and play these shared files.
 
 - Supports sharing files in Matroska and MP4/M4V/MOV container formats.
