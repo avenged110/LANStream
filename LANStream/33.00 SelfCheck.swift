@@ -203,21 +203,8 @@ enum SelfCheck: Loggable {
         }
         defer { Darwin.close(fd) }
 
-        // Bind an ephemeral port on all interfaces. Unconnected: see the note above.
-        var local = sockaddr_in()
-        local.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        local.sin_family = sa_family_t(AF_INET)
-        local.sin_port = 0
-        local.sin_addr.s_addr = in_addr_t(0)
-        let bound = unsafe withUnsafePointer(to: &local) {
-            unsafe $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                unsafe bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard bound == 0 else {
-            return .failed("Could not bind a socket to search with (errno \(errno)).")
-        }
-
+        // Left unbound: the send below assigns an ephemeral port on all interfaces.
+        // Unconnected: see the note above.
         var ttl: Int32 = 2
         unsafe setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, socklen_t(MemoryLayout<Int32>.size))
 
@@ -249,12 +236,10 @@ enum SelfCheck: Loggable {
         group.sin_addr.s_addr = in_addr_t(0xEFFF_FFFA).bigEndian
 
         let searchBytes = Array(search.utf8)
-        let sendResult = unsafe withUnsafePointer(to: &group) {
-            unsafe $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { addr in
-                unsafe searchBytes.withUnsafeBytes { raw in
-                    unsafe sendto(fd, raw.baseAddress, raw.count, 0, addr,
-                           socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
+        let sendResult = unsafe withUnsafePointer(to: group) {
+            unsafe $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                unsafe sendto(fd, searchBytes, searchBytes.count, 0, $0,
+                              socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         guard sendResult >= 0 else {

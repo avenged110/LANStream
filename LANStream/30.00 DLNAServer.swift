@@ -1221,6 +1221,17 @@ actor DLNAServer: Loggable {
         }
 
         // Routine confirmation, kept sparse: once every thirty ticks is half-hourly.
+        // A recovery drops requests that arrive while it is running, which can include
+        // the address changing a second time (Wi-Fi first, then Ethernet).
+        let currentAddress = NetworkInterface.primaryIPv4Address()
+        if currentAddress != lastAdvertisedAddress {
+            await recover(reason: "the health watchdog found the local address changed "
+                          + "(\(lastAdvertisedAddress ?? "none") → "
+                          + "\(currentAddress ?? "none"))",
+                          force: true)
+            return
+        }
+
         if tick % 30 == 0 {
             let port = await httpServer.port
             let connections = await httpServer.connectionCount

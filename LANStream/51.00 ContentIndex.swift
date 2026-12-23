@@ -111,9 +111,10 @@ actor ContentIndex: Loggable {
     //
     // Kept for the life of the process rather than rebuilt from the published tree,
     // so a drive that is unplugged and returns does not have several hundred headers
-    // read again while it is still spinning up. An entry for a deleted file stays
-    // behind; at a few dozen bytes each that costs nothing worth tracking.
+    // read again while it is still spinning up. Entries for
+    // absent files are dropped only once maximumAbsentDurations of them pile up.
     private var durations: DurationCache = [:]
+    private static let maximumAbsentDurations = 20_000
 
     // MARK: - Read
     func currentSnapshot() -> ContentSnapshot { snapshot }
@@ -150,6 +151,11 @@ actor ContentIndex: Loggable {
         }.value
 
         durations.merge(built.durationsFound) { _, new in new }
+        // Entries for absent files are kept on purpose, since a drive may come back, but
+        // not without limit: this runs for months and files get renamed and deleted.
+        if durations.count > built.nodes.count + Self.maximumAbsentDurations {
+            durations = durations.filter { built.nodes[$0.key] != nil }
+        }
 
         let nodes = built.nodes
         let fileCount = built.fileCount
@@ -241,7 +247,7 @@ actor ContentIndex: Loggable {
         let modifiedAt: Date?
         // nil when the header could not be read, so an unreadable file is attempted
         // once per change rather than on every rescan.
-        let seconds: Double?
+        let seconds: Double
     }
 
     typealias DurationCache = [String: CachedDuration]
@@ -452,9 +458,13 @@ actor ContentIndex: Loggable {
             } else {
                 duration = MediaDuration.seconds(forFileAt: child)
                 result.durationsRead += 1
-                result.durationsFound[childID] = CachedDuration(byteSize: byteSize,
-                                                                modifiedAt: modifiedAt,
-                                                                seconds: duration)
+                // Only a success is remembered. A failure may have been a passing drive
+                // or network error, and this cache lasts until the app quits.
+                if let duration {
+                    result.durationsFound[childID] = CachedDuration(byteSize: byteSize,
+                                                                    modifiedAt: modifiedAt,
+                                                                    seconds: duration)
+                }
             }
             if duration == nil { result.durationsUnknown += 1 }
 

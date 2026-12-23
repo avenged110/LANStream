@@ -124,16 +124,13 @@ enum DeviceIcon: Loggable {
         NSGraphicsContext.current = context
         let bounds = NSRect(x: 0, y: 0, width: side, height: side)
 
-        // JPEG has no alpha, and an app icon is a rounded square with transparent
-        // corners. Left to the encoder those corners become whatever the buffer
-        // happened to contain; painted black first they become black, which is what
-        // a player's list background almost always is. Chosen over white because a
-        // dark corner reads as part of the artwork while a white one reads as a
-        // rendering fault.
-        if !variant.isPNG {
-            NSColor.black.setFill()
-            bounds.fill()
-        }
+        // Every pixel is set before the icon is drawn over it, so nothing the buffer
+        // happened to contain can show through the icon's transparent corners. JPEG
+        // has no alpha, so its corners are painted black, which is what a player's list
+        // background almost always is. Chosen over white because a dark corner reads as
+        // part of the artwork while a white one reads as a rendering fault.
+        (variant.isPNG ? NSColor.clear : NSColor.black).setFill()
+        bounds.fill(using: .copy)
 
         icon.draw(in: bounds, from: .zero, operation: .sourceOver, fraction: 1.0)
         NSGraphicsContext.restoreGraphicsState()

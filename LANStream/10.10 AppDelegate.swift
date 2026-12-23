@@ -135,7 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
         // been observed to start apps with the regular policy in some macOS builds.
         NSApp.setActivationPolicy(.accessory)
 
-        Self.log("LAN Stream starting. Bundle version \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"), UDN uuid:\(Preferences.serverUUID).")
+        Self.log("LAN Stream starting. Bundle version \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?")), UDN uuid:\(Preferences.serverUUID).")
         // Logged immediately after the version, and before anything can fail, because
         // every filesystem symptom in this app reads differently depending on the
         // answer. "The folder is unreachable" means a missing drive outside the

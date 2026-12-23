@@ -573,6 +573,23 @@ actor HTTPServer: Loggable {
     private func publishStreamCount() {
         streamCountGeneration &+= 1
         onActiveStreamCountChanged(streams.count, streamCountGeneration)
+        updateSleepPrevention()
+    }
+
+    // Held while a file is being sent. Network traffic does not count as activity to
+    // macOS, so a Mac nobody is using would otherwise go to sleep partway through a
+    // film. Only idle sleep is prevented: the display still sleeps, and closing the lid
+    // or choosing Sleep still works.
+    private var sleepPrevention: (any NSObjectProtocol)?
+
+    private func updateSleepPrevention() {
+        if streams.isEmpty {
+            if let sleepPrevention { ProcessInfo.processInfo.endActivity(sleepPrevention) }
+            sleepPrevention = nil
+        } else if sleepPrevention == nil {
+            sleepPrevention = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiated, reason: "Streaming a file to a player")
+        }
     }
 
     var activeStreams: [ActiveStream] {

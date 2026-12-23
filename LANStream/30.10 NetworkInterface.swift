@@ -59,18 +59,13 @@ enum NetworkInterface {
             // Blu-ray player, and they routinely sort ahead of the real NIC.
             guard !isVirtualInterface(named: name) else { continue }
 
-            var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            let result = unsafe getnameinfo(addressPointer,
-                                     socklen_t(addressPointer.pointee.sa_len),
-                                     &buffer, socklen_t(buffer.count),
-                                     nil, 0, NI_NUMERICHOST)
-            guard result == 0 else { continue }
-
-            // String(decoding:as:) rather than String(cString:), which is deprecated
-            // for array arguments. getnameinfo null-terminates within the buffer, so
-            // the bytes up to that terminator are the address text.
-            let ipv4 = String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) },
-                              as: UTF8.self)
+            // The family was checked above, so this is a sockaddr_in. Its four address
+            // bytes are copied out and formatted here, which leaves no C string buffer
+            // to size, terminate, and decode.
+            let address = UInt32(bigEndian: unsafe UnsafeRawPointer(addressPointer)
+                .loadUnaligned(as: sockaddr_in.self).sin_addr.s_addr)
+            let ipv4 = [24, 16, 8, 0].map { String(address >> $0 & 0xFF) }
+                .joined(separator: ".")
             // 169.254/16 is a self-assigned address, meaning DHCP failed. It is
             // technically routable to a peer in the same state but is never the
             // right thing to advertise.

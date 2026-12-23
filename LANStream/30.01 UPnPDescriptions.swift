@@ -291,36 +291,37 @@ enum XML {
     // looks-fine-from-the-inside failure shape this server is written to avoid, and
     // losing an unrenderable character from a title costs nothing next to it.
     //
-    // Walked by Unicode scalar rather than by Character. A control character followed
-    // by a combining mark forms ONE Character of two scalars, and a per-Character test
-    // let that pair through whole — control byte included — which is exactly the
-    // document-breaking input this exists to stop.
+    // Walked by UTF-8 byte rather than by Character. A control character followed by a
+    // combining mark forms ONE Character, and a per-Character test let that pair
+    // through whole — control byte included — which is exactly the document-breaking
+    // input this exists to stop. Bytes rather than Unicode scalars for speed: a folder
+    // listing is escaped a second time as a whole, so this sees up to a megabyte at
+    // once, and building the result scalar by scalar took over a second for that.
+    //
+    // Besides the C0 controls other than tab, line feed, and carriage return, XML 1.0
+    // excludes U+FFFE and U+FFFF, which are EF BF BE and EF BF BF in UTF-8.
     static func escape(_ string: String) -> String {
-        var result = String.UnicodeScalarView()
-        for scalar in string.unicodeScalars {
-            switch scalar {
-            case "&":  result.append(contentsOf: "&amp;".unicodeScalars)
-            case "<":  result.append(contentsOf: "&lt;".unicodeScalars)
-            case ">":  result.append(contentsOf: "&gt;".unicodeScalars)
-            case "\"": result.append(contentsOf: "&quot;".unicodeScalars)
-            case "'":  result.append(contentsOf: "&apos;".unicodeScalars)
-            default:
-                guard !isForbiddenInXML(scalar) else { continue }
-                result.append(scalar)
+        var result: [UInt8] = []
+        result.reserveCapacity(string.utf8.count + string.utf8.count / 4)
+        for byte in string.utf8 {
+            switch byte {
+            case UInt8(ascii: "&"):  result.append(contentsOf: "&amp;".utf8)
+            case UInt8(ascii: "<"):  result.append(contentsOf: "&lt;".utf8)
+            case UInt8(ascii: ">"):  result.append(contentsOf: "&gt;".utf8)
+            case UInt8(ascii: "\""): result.append(contentsOf: "&quot;".utf8)
+            case UInt8(ascii: "'"):  result.append(contentsOf: "&apos;".utf8)
+            case 0x09, 0x0A, 0x0D:   result.append(byte)
+            case 0x00...0x1F:        continue
+            case 0xBE, 0xBF:
+                if result.count >= 2, result[result.count - 1] == 0xBF,
+                   result[result.count - 2] == 0xEF {
+                    result.removeLast(2)
+                } else {
+                    result.append(byte)
+                }
+            default:                 result.append(byte)
             }
         }
-        return String(result)
-    }
-
-    // What XML 1.0's Char production excludes and a Swift string can hold: the C0
-    // controls other than tab (0x09), line feed (0x0A), and carriage return (0x0D),
-    // plus the two noncharacters U+FFFE and U+FFFF.
-    private static func isForbiddenInXML(_ scalar: Unicode.Scalar) -> Bool {
-        switch scalar.value {
-        case 0x09, 0x0A, 0x0D: return false
-        case 0x00...0x1F:      return true
-        case 0xFFFE, 0xFFFF:   return true
-        default:               return false
-        }
+        return String(decoding: result, as: UTF8.self)
     }
 }

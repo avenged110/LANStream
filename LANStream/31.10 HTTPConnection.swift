@@ -13,6 +13,17 @@ import Network
 actor HTTPConnection: Loggable {
     nonisolated static let logTag = "[HTTPConnection]"
 
+    // Runs this actor on a queue of its own instead of Swift's shared thread pool.
+    // Serving a file means blocking reads, and one from a drive that is spinning up or
+    // a network share that has stalled can take seconds or never return. The shared
+    // pool has only one thread per core, so a handful of those would stop everything
+    // else in the app, discovery included.
+    private let executor = DispatchSerialQueue(label: "app.LANStream.connection",
+                                               qos: .userInitiated)
+    nonisolated var unownedExecutor: UnownedSerialExecutor {
+        unsafe executor.asUnownedSerialExecutor()
+    }
+
     // Ceiling on the chunk size for media transfers. 256 KB is large enough that
     // per-send overhead is negligible on a gigabit LAN, and small enough that a
     // canceled transfer (the user stopping playback) is noticed within a few
@@ -145,6 +156,8 @@ actor HTTPConnection: Loggable {
 
     // MARK: - Lifecycle
     func start() {
+        // The server can stop between accepting a connection and this running.
+        guard !isClosed else { return }
         peerDescription = NetworkDescription.describe(endpoint: connection.endpoint)
         lastActivityAt = Date()
         startIdleWatchdog()

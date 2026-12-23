@@ -22,15 +22,13 @@
 import Foundation
 import CoreServices
 
-// FSEvents hands its callback a raw context pointer, so this type must be
-// reachable from a C function. It is @unchecked Sendable because its mutable
-// state is confined to the serial queue the stream is scheduled on, plus the
-// start/stop calls made from the owning actor, which never overlap.
+// Holds the event stream and nothing the callback touches: events go to a separate
+// Relay that the stream itself keeps alive. Not Sendable, so the compiler confines it
+// to the actor that owns it.
 //
 // @safe because the raw FSEventStreamRef never leaves this class: it is created,
-// scheduled and released here, and teardown is serialized on the stream's own
-// queue (see stopStream), so callers see only a safe start/stop interface.
-@safe final class FolderWatcher: @unchecked Sendable, Loggable {
+// scheduled and released here, so callers see only a safe start/stop interface.
+@safe final class FolderWatcher: Loggable {
     nonisolated static let logTag = "[FolderWatcher]"
 
     // Coalescing window handed to FSEvents. Copying a film into a shared folder
@@ -40,11 +38,27 @@ import CoreServices
     private static let latencySeconds: CFTimeInterval = 1.0
 
     private let queue = DispatchQueue(label: "app.LANStream.fsevents", qos: .utility)
-    private let onChange: @Sendable () -> Void
+    private let relay: Relay
     private var stream: FSEventStreamRef?
 
     init(onChange: @escaping @Sendable () -> Void) {
-        self.onChange = onChange
+        relay = Relay(onChange: onChange)
+    }
+
+    // What the C callback receives. The stream retains it through the context's own
+    // callbacks, so it cannot be freed while an event is being delivered. Handing the
+    // stream an unretained watcher instead meant that a watcher released during a
+    // callback could be torn down ON the stream's queue, where the barrier in
+    // stopStream would wait on itself.
+    fileprivate final class Relay: Sendable {
+        private let onChange: @Sendable () -> Void
+
+        init(onChange: @escaping @Sendable () -> Void) { self.onChange = onChange }
+
+        func handleEvents(count: Int) {
+            FolderWatcher.log("Filesystem change detected (\(count) event(s)) — rescanning.")
+            onChange()
+        }
     }
 
     deinit { stopStream() }
@@ -69,9 +83,16 @@ import CoreServices
 
         var context = unsafe FSEventStreamContext(
             version: 0,
-            info: unsafe Unmanaged.passUnretained(self).toOpaque(),
-            retain: nil,
-            release: nil,
+            info: unsafe Unmanaged.passUnretained(relay).toOpaque(),
+            retain: { info in
+                if let info = unsafe info {
+                    _ = unsafe Unmanaged<Relay>.fromOpaque(info).retain()
+                }
+                return unsafe info
+            },
+            release: { info in
+                if let info = unsafe info { unsafe Unmanaged<Relay>.fromOpaque(info).release() }
+            },
             copyDescription: nil)
 
         // kFSEventStreamCreateFlagWatchRoot also reports the watched directory
@@ -119,12 +140,9 @@ import CoreServices
     // Non-isolated teardown, safe to call from deinit and repeatedly.
     //
     // The invalidation runs synchronously ON the stream's own queue. Callbacks are
-    // delivered on that queue, so a barrier there is what guarantees none is
-    // mid-flight when the stream is released — and since the FSEvents context holds
-    // this object UNRETAINED, a callback that outlived the release would be reading
-    // freed memory. Tearing down from an arbitrary thread leaves exactly that window
-    // open. There is no deadlock risk: nothing running on the queue ever calls back
-    // into this method, so the barrier can never wait on itself.
+    // delivered on that queue, so a barrier there guarantees that none is mid-flight
+    // and none arrives once this returns. It cannot wait on itself, because nothing
+    // that runs on the queue holds a reference to this object.
     private func stopStream() {
         guard let stream = unsafe stream else { return }
         unsafe self.stream = nil
@@ -134,22 +152,16 @@ import CoreServices
             unsafe FSEventStreamRelease(stream)
         }
     }
-
-    // Called from the C callback on the stream's queue.
-    fileprivate func handleEvents(count: Int) {
-        Self.log("Filesystem change detected (\(count) event(s)) — rescanning.")
-        onChange()
-    }
 }
 
 // MARK: - C callback
 // Kept at file scope because FSEventStreamCallback is a C function pointer and
-// cannot capture context; the watcher arrives through the info pointer instead.
+// cannot capture context; the relay arrives through the info pointer instead.
 private let folderWatcherCallback: FSEventStreamCallback = {
     _, info, numEvents, _, _, _ in
     guard let info = unsafe info else { return }
-    let watcher = unsafe Unmanaged<FolderWatcher>.fromOpaque(info).takeUnretainedValue()
-    watcher.handleEvents(count: numEvents)
+    let relay = unsafe Unmanaged<FolderWatcher.Relay>.fromOpaque(info).takeUnretainedValue()
+    relay.handleEvents(count: numEvents)
 }
 
 // MARK: - Volume locality

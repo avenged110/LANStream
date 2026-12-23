@@ -948,6 +948,7 @@ actor SSDPResponder: Loggable {
 
         var connection = NWConnection(to: endpoint,
                                       using: replyParameters(bindingSourcePort: true))
+        Self.cancelAfterTimeout(connection)
         if await !Self.waitUntilReady(connection) {
             connection.cancel()
             // The fallback the note above promises: from an ephemeral port rather than
@@ -956,6 +957,7 @@ actor SSDPResponder: Loggable {
                 + "\(Self.multicastPort); replying from an ephemeral port instead.")
             connection = NWConnection(to: endpoint,
                                       using: replyParameters(bindingSourcePort: false))
+            Self.cancelAfterTimeout(connection)
             guard await Self.waitUntilReady(connection) else {
                 connection.cancel()
                 Self.log("WARNING: could not open reply channel to \(endpoint).")
@@ -976,6 +978,18 @@ actor SSDPResponder: Loggable {
             }
         }
     }
+
+    // Bounds one reply. Canceling resolves whatever the connection is waiting for, be it
+    // becoming ready or a send. Replies are chained, so one that never resolved (a
+    // firewall holding the traffic while its prompt goes unanswered, for example) would
+    // hold back the answer to every later search from every player.
+    private nonisolated static func cancelAfterTimeout(_ connection: NWConnection) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + replyTimeout) {
+            connection.cancel()
+        }
+    }
+
+    private static let replyTimeout: TimeInterval = 3
 
     private nonisolated static func waitUntilReady(_ connection: NWConnection) async -> Bool {
         await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
@@ -1103,7 +1117,8 @@ actor SSDPResponder: Loggable {
         // accounting below exists and reports separately.
         noteInboundTrafficObserved()
 
-        guard let text = String(data: data, encoding: .utf8) else { return }
+        // Lenient, so a stray non-UTF-8 byte in one header cannot hide a whole search.
+        let text = String(decoding: data, as: UTF8.self)
 
         // Headers are parsed for every datagram rather than only for searches,
         // because classifying the sender has to happen before the M-SEARCH filter

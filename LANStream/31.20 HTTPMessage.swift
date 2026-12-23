@@ -149,9 +149,9 @@ struct HTTPRequestParser {
         }
 
         let headerData = buffer[buffer.startIndex..<headerEnd.lowerBound]
-        guard let headerText = String(data: headerData, encoding: .utf8) else {
-            throw ParseError.malformedRequestLine
-        }
+        // Decoded leniently: a player that sends its name in Latin-1 in some header this
+        // server never reads should still be answered.
+        let headerText = String(decoding: headerData, as: UTF8.self)
 
         var lines = headerText.components(separatedBy: "\r\n")
         guard !lines.isEmpty else { throw ParseError.malformedRequestLine }

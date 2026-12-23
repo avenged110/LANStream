@@ -478,11 +478,16 @@ final class FolderStore: Loggable {
         // offset on top — which this used to do — double-counted that restoration
         // and pushed every entry after the first one slot too far right, so undoing
         // a multi-row deletion of non-adjacent rows silently reordered the list.
+        let countBefore = folders.count
         for item in batch.sorted(by: { $0.index < $1.index }) {
+            // The same folder may have been added again since it was removed.
+            guard !folders.contains(where: {
+                $0.lastKnownPath == item.folder.lastKnownPath
+            }) else { continue }
             folders.insert(item.folder, at: min(item.index, folders.count))
         }
         persist()
-        Self.log("Restored \(batch.count) shared folder(s) via undo.")
+        Self.log("Restored \(folders.count - countBefore) shared folder(s) via undo.")
     }
 
     private func persist() {
