@@ -1,7 +1,5 @@
 # LAN Stream
 
-![LAN Stream settings window and menu](README_hero_image.png)
-
 A macOS 15 MenuBar applet that shares folders of video files with other devices on your local network as a DLNA/UPnP media server. Compatible smart TVs, media players, and similar clients can discover, browse, and play these shared files.
 
 - Supports sharing files in Matroska and MP4/M4V/MOV container formats.
@@ -9,6 +7,8 @@ A macOS 15 MenuBar applet that shares folders of video files with other devices 
 - Shared folders and the server name and port can be configured in Settings.
 
 It felt like every DLNA-style media server option out there for macOS was either garbage and/or grossly overcomplicated for what I needed and constantly giving me problems. All I want is to access Matroska files from my Mac mini file server on my Oppo UDP, so LAN Stream does exactly this and nothing more. Conforms to UPnP AV/DLNA guidelines and was tested with Oppo UDP-203/205 players and VLC.
+
+![LAN Stream's Settings window and menu bar menu.](README_hero_image.png)
 
 ## Installation and Usage
 
