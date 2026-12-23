@@ -281,13 +281,18 @@ public struct MenuBarIcon {
     /// `toolTip` is nil.
     public var accessibilityDescription: String?
     public var toolTip: String?
+    /// Text drawn after the glyph, in the same button (a live value such as free disk
+    /// space). Nil or empty shows the glyph alone.
+    public var label: String?
 
     public init(symbol: SymbolSpec?,
                 fallbackSymbol: SymbolSpec? = nil,
                 fallbackTitle: String? = nil,
                 alpha: CGFloat = 1.0,
                 accessibilityDescription: String? = nil,
-                toolTip: String? = nil) {
+                toolTip: String? = nil,
+                label: String? = nil) {
+        self.label = label
         self.symbol = symbol
         self.fallbackSymbol = fallbackSymbol
         self.fallbackTitle = fallbackTitle
@@ -301,10 +306,12 @@ public struct MenuBarIcon {
                               fallbackTitle: String? = nil,
                               alpha: CGFloat = 1.0,
                               accessibilityDescription: String? = nil,
-                              toolTip: String? = nil) -> MenuBarIcon {
+                              toolTip: String? = nil,
+                              label: String? = nil) -> MenuBarIcon {
         MenuBarIcon(symbol: spec, fallbackSymbol: fallbackSymbol,
                     fallbackTitle: fallbackTitle, alpha: alpha,
-                    accessibilityDescription: accessibilityDescription, toolTip: toolTip)
+                    accessibilityDescription: accessibilityDescription, toolTip: toolTip,
+                    label: label)
     }
 }
 
@@ -631,6 +638,23 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
 
     // MARK: Icon
 
+    /// The glyph's companion text. Monospaced digits keep a changing number from
+    /// shifting the item's width, and the baseline is lowered so the text sits
+    /// vertically centered beside the glyph.
+    private func applyLabel(_ label: String?, to button: NSStatusBarButton) {
+        guard let label, !label.isEmpty else {
+            if !button.title.isEmpty { button.title = "" }
+            if button.imagePosition != .imageOnly { button.imagePosition = .imageOnly }
+            return
+        }
+        let title = NSAttributedString(string: label, attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular),
+            .baselineOffset: -1.5,
+        ])
+        if button.imagePosition != .imageLeading { button.imagePosition = .imageLeading }
+        if button.attributedTitle != title { button.attributedTitle = title }
+    }
+
     private func applyIcon(_ icon: MenuBarIcon) {
         guard let button = statusItem?.button else { return }
 
@@ -642,7 +666,7 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
         if let resolved {
             let image = SymbolCache.shared.image(resolved, alpha: icon.alpha)
             if button.image !== image { button.image = image }
-            if !button.title.isEmpty { button.title = "" }
+            applyLabel(icon.label, to: button)
         } else if let fallbackTitle = icon.fallbackTitle {
             /// No glyph resolved — a private-bundle symbol on a system that moved it, or a
             /// system symbol newer than this OS. Text beats an empty status item.

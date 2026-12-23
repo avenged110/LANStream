@@ -718,7 +718,8 @@ actor SSDPResponder: Loggable {
                 + "order: (1) a third-party firewall such as Little Snitch — inbound "
                 + "UDP to port 1900 and membership of 239.255.255.250 must be "
                 + "permitted; (2) the network itself — some Wi-Fi networks and VLAN "
-                + "setups do not pass multicast between clients."
+                + "setups do not pass multicast between clients, and a switch with IGMP "
+                + "snooping on needs an IGMP querier."
         } else if receivedMSearchCount == 0 {
             // Traffic from other devices IS arriving, so the inbound path is
             // genuinely open and the absence of searches really is just an absence
@@ -728,7 +729,10 @@ actor SSDPResponder: Loggable {
                 + "(\(externalDatagramCount) datagram(s) from other devices, last "
                 + "\(sinceExternal); \(receivedDatagramCount) in total), but no "
                 + "M-SEARCH has arrived yet. That is normal if no player has looked "
-                + "for a media server since this app started."
+                + "for a media server since this app started. If players do connect but "
+                + "take up to one announcement interval to list this server, suspect a "
+                + "switch or access point with IGMP snooping on and no IGMP querier: it "
+                + "forwards searches only to ports it remembers as listening."
         } else {
             verdict = initial ? "DISCOVERY OK" : "Discovery health"
             line = "\(verdict): \(receivedDatagramCount) datagram(s) received "

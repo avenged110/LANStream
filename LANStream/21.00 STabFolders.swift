@@ -385,24 +385,20 @@ final class SettingsTabFoldersController: NSViewController,
     }
 
     @objc private func addFolder(_ sender: Any?) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = true
-        panel.canCreateDirectories = false
-        panel.resolvesAliases = true
-        panel.title = "Choose Folders to Share"
-        panel.prompt = "Share"
-
-        let completion: (NSApplication.ModalResponse) -> Void = { [weak self] response in
-            guard let self, response == .OK else { return }
-            self.addFolders(panel.urls)
-        }
-
-        if let window = unsafe view.window {
-            panel.beginSheetModal(for: window, completionHandler: completion)
-        } else {
-            completion(panel.runModal())
+        // Opens wherever a folder was last chosen. The presenter's own default is the
+        // Desktop, which for a sandboxed app is the container's rather than the user's.
+        OpenPanelPresenter.defaults.directory = .system
+        let configuration = OpenPanelConfiguration(canChooseFiles: false,
+                                                   canChooseDirectories: true,
+                                                   allowsMultipleSelection: true,
+                                                   title: "Choose Folders to Share",
+                                                   prompt: "Share",
+                                                   canCreateDirectories: false)
+        let window = unsafe view.window
+        Task { [weak self] in
+            guard case .urls(let urls) = await OpenPanelPresenter.present(
+                configuration: configuration, attachedTo: window) else { return }
+            self?.addFolders(urls)
         }
     }
 

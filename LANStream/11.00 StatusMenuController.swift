@@ -368,13 +368,15 @@ final class StatusMenuController: NSObject, Loggable {
     }
 
     // MARK: - About panel
-    // The standard macOS About panel, which renders the app icon, name and version
-    // and picks up the GPL-3.0 text from Credits.html in the bundle's Resources.
+    // The standard macOS About panel, with the GPL-3.0 text from Credits.html in the
+    // bundle's Resources. Opened through the shared AboutPanel ("93.00 UtilityKit.swift"),
+    // which reads that file itself: AppKit would load it through WebKit on the main
+    // thread, and the app could hang for seconds.
     // An .accessory app is not frontmost when its menu is dismissed, so it has to
     // bring itself forward or the panel opens behind whatever is frontmost.
     private func showAboutPanel() {
         NSApp.activate()
-        NSApp.orderFrontStandardAboutPanel(nil)
+        AboutPanel.show()
         Self.log("Opening the standard About panel.")
     }
 }
